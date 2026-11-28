@@ -2437,7 +2437,8 @@ async function markGiveawayCompleted(giveawayId) {
 // =========================================================================
 // Title Giveaways Tables
 // =========================================================================
-db.run(`
+const titleGiveawaySchema = new Promise(resolve => {
+  db.run(`
   CREATE TABLE IF NOT EXISTS title_giveaways (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     message_id TEXT NOT NULL,
@@ -2447,11 +2448,20 @@ db.run(`
     winners INTEGER NOT NULL,
     giveaway_name TEXT NOT NULL DEFAULT 'Untitled Title Giveaway',
     repeat INTEGER DEFAULT 0,
+    duration_ms INTEGER,
     is_completed INTEGER DEFAULT 0
   )
-`, (err) => {
-  if (err) console.error('❌ Error creating title_giveaways table:', err);
-  else console.log('✅ Title giveaways table is ready.');
+`, (createError) => {
+    if (createError) return resolve(createError);
+    db.all('PRAGMA table_info(title_giveaways)', (error, columns) => {
+      if (error || columns.some(column => column.name === 'duration_ms')) return resolve(error);
+      db.run('ALTER TABLE title_giveaways ADD COLUMN duration_ms INTEGER', (alterError) => {
+        // The bot and dashboard may both initialize the same SQLite database.
+        if (alterError?.message.includes('duplicate column name: duration_ms')) return resolve(null);
+        resolve(alterError);
+      });
+    });
+  });
 });
 
 db.run(`
@@ -2521,12 +2531,14 @@ ensureTitleGiveawayPrizeColumn();
 
 
 // Save a new title giveaway (separate rails) and return its auto-generated id.
-async function saveTitleGiveaway(discordMessageId, channelId, endTime, prize, winners, name, repeat) {
+async function saveTitleGiveaway(discordMessageId, channelId, endTime, prize, winners, name, repeat, durationMs = null) {
+  const schemaError = await titleGiveawaySchema;
+  if (schemaError) throw schemaError;
   return new Promise((resolve, reject) => {
     db.run(
-      `INSERT INTO title_giveaways (message_id, channel_id, end_time, prize, winners, giveaway_name, repeat, is_completed)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
-      [discordMessageId, channelId, endTime, prize, winners, name, repeat],
+      `INSERT INTO title_giveaways (message_id, channel_id, end_time, prize, winners, giveaway_name, repeat, duration_ms, is_completed)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      [discordMessageId, channelId, endTime, prize, winners, name, repeat, durationMs],
       function (err) {
         if (err) return reject(err);
         resolve(this.lastID);
@@ -2535,12 +2547,14 @@ async function saveTitleGiveaway(discordMessageId, channelId, endTime, prize, wi
   });
 }
 
-// Get all active title giveaways.
-async function getActiveTitleGiveaways() {
+// Include giveaways whose deadline passed while the bot was offline.
+async function getPendingTitleGiveaways() {
+  const schemaError = await titleGiveawaySchema;
+  if (schemaError) throw schemaError;
   return new Promise((resolve, reject) => {
     db.all(
-      'SELECT * FROM title_giveaways WHERE end_time > ? AND is_completed = 0',
-      [Date.now()],
+      'SELECT * FROM title_giveaways WHERE is_completed = 0',
+      [],
       (err, rows) => {
         if (err) reject(err);
         else resolve(rows || []);
@@ -3939,7 +3953,7 @@ module.exports = {
 
   // Title Giveaway
 saveTitleGiveaway,
-getActiveTitleGiveaways,
+getPendingTitleGiveaways,
 deleteTitleGiveaway,
 getTitleGiveawayByMessageId,
 addTitleGiveawayEntry,

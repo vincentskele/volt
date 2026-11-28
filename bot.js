@@ -76,9 +76,8 @@ const {
   getTitleGiveawayByMessageId,
   addTitleGiveawayEntry,
   removeTitleGiveawayEntry,
-  getActiveTitleGiveaways,
+  getPendingTitleGiveaways,
   getTitleGiveawayEntries,
-  markTitleGiveawayCompleted,
   setDaoCallPresence,
   getDaoCallProgress,
   awardDaoCallAttendance,
@@ -558,75 +557,18 @@ client.on('messageReactionRemove', async (reaction, user) => {
 // 🏷️ TITLE GIVEAWAY CONCLUDE + RECOVERY
 // =========================================
 
-async function concludeTitleGiveaway(titleGiveaway) {
-  try {
-    const locked = await markTitleGiveawayCompleted(titleGiveaway.id);
-    if (!locked) {
-      console.warn(`[WARN] Title giveaway ${titleGiveaway.id} already completed. Skipping.`);
-      return;
-    }
-
-    const channel = await client.channels.fetch(titleGiveaway.channel_id).catch(() => null);
-    const participantIDs = await getTitleGiveawayEntries(titleGiveaway.id);
-    console.log(`[INFO] Concluding title giveaway ID=${titleGiveaway.id} | entries=${participantIDs.length}`);
-
-    if (!participantIDs.length) {
-      if (channel) await channel.send(`🏷️ Title giveaway "**${titleGiveaway.giveaway_name}**" ended, but no one entered.`);
-      return;
-    }
-
-    const pool = [...participantIDs];
-    const winners = [];
-    while (winners.length < Math.min(titleGiveaway.winners, pool.length)) {
-      winners.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
-    }
-
-    const winnerMentions = winners.map(id => `<@${id}>`).join(', ');
-
-    if (!isNaN(titleGiveaway.prize)) {
-      const prizeAmount = parseInt(titleGiveaway.prize, 10);
-      for (const winnerId of winners) await updateWallet(winnerId, prizeAmount, {
-        eventType: 'earned', source: 'title_giveaway', metadata: { giveawayId: titleGiveaway.id },
-      });
-      if (channel) await channel.send(
-        `🏷️ **${titleGiveaway.giveaway_name}** ended!\n` +
-        `Winners: ${winnerMentions}\n` +
-        `Prize: **${prizeAmount}**`
-      );
-    } else {
-      const shopItem = await getPrizeShopItemByName(titleGiveaway.prize);
-      if (!shopItem) {
-        if (channel) await channel.send(`⚠️ **${titleGiveaway.giveaway_name}** ended, but prize item "**${titleGiveaway.prize}**" no longer exists in the shop.`);
-        return;
-      }
-      for (const winnerId of winners) await addItemToInventory(winnerId, shopItem.itemID);
-      if (channel) await channel.send(
-        `🏷️ **${titleGiveaway.giveaway_name}** ended!\n` +
-        `Winners: ${winnerMentions}\n` +
-        `Prize: **${shopItem.name}**`
-      );
-    }
-  } catch (err) {
-    console.error(`❌ Error concluding title giveaway "${titleGiveaway.giveaway_name}":`, err);
-  }
-}
+const { concludeTitleGiveaway } = require('./commands/giveaway/title-giveaway');
 
 client.once('clientReady', async () => {
-  const activeTitleGiveaways = await getActiveTitleGiveaways();
-  console.debug(`Restoring ${activeTitleGiveaways.length} active title giveaways.`);
-
-  for (const tg of activeTitleGiveaways) {
-    // Sync any reactions that came in while bot was offline
-    await syncTitleGiveawayEntries(tg);
-
-    const timeLeft = tg.end_time - Date.now();
-    if (timeLeft > 0) {
-      scheduleAt(tg.end_time, () => concludeTitleGiveaway(tg));
-      console.debug(`Rescheduled title giveaway "${tg.giveaway_name}" (ID: ${tg.id}) — ${formatDuration(timeLeft)} remaining.`);
-    } else {
-      await concludeTitleGiveaway(tg);
-      console.log(`⏰ Title giveaway "${tg.giveaway_name}" (ID: ${tg.id}) expired while offline — concluded immediately.`);
+  try {
+    const pending = await getPendingTitleGiveaways();
+    console.debug(`Restoring ${pending.length} pending title giveaways.`);
+    for (const giveaway of pending) {
+      await syncTitleGiveawayEntries(giveaway);
+      scheduleAt(giveaway.end_time, () => concludeTitleGiveaway(client, giveaway));
     }
+  } catch (err) {
+    console.error('❌ Could not restore title giveaways:', err);
   }
 });
 

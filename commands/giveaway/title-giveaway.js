@@ -1,13 +1,15 @@
 // One command creates the complete set of title giveaways. Each title's
-// environment variable controls the number of winners for that title.
+// environment variable specifies the Discord channel for that title.
 const { SlashCommandBuilder } = require('@discordjs/builders');
 const { EmbedBuilder, PermissionsBitField, AttachmentBuilder } = require('discord.js');
 const path = require('path');
 const fs = require('fs');
 const db = require('../../db');
+const { formatCurrency } = require('../../points');
 
 const ENTRY_EMOJI = '🏷️';
 const LONG_TIMEOUT_MAX = 2_147_483_647;
+const BANNER_PATH = path.join(__dirname, '../banner_title.png');
 const TITLE_CONFIG = [
   { name: 'Drone', env: 'DRONE' },
   { name: 'Administrator', env: 'ADMINISTRATOR' },
@@ -37,51 +39,114 @@ function scheduleAt(endTimeMs, fn) {
 function readConfiguredTitles(env = process.env) {
   const invalid = [];
   const titles = TITLE_CONFIG.map((title) => {
-    const rawValue = String(env[title.env] ?? '').trim();
-    const winners = Number(rawValue);
-    if (!/^\d+$/.test(rawValue) || !Number.isSafeInteger(winners) || winners <= 0) {
+    const channelId = String(env[title.env] ?? '').trim();
+    if (!/^[1-9]\d{16,19}$/.test(channelId)) {
       invalid.push(title.env);
     }
-    return { ...title, winners };
+    return { ...title, channelId };
   });
   if (invalid.length) {
-    throw new Error(`Set these environment variables to positive whole-number winner counts: ${invalid.join(', ')}`);
+    throw new Error(`Set these environment variables to Discord channel IDs: ${invalid.join(', ')}`);
   }
   return titles;
 }
 
-async function concludeTitleGiveaway({ id, channel, giveawayName, prize, winnersCount }) {
+async function startTitleGiveaway(channel, { giveaway_name, prize, winners, repeat, duration_ms }, endTime) {
+  const endDate = new Date(endTime);
+  const embed = new EmbedBuilder()
+    .setTitle(`🏷️ ${giveaway_name}`)
+    .setDescription(
+      `Prize: **${prize}**\nWinners: **${winners}**\n` +
+      `⏳ Ends at <t:${Math.floor(endTime / 1000)}:F>\n\nReact with ${ENTRY_EMOJI} to enter!`
+    )
+    .setColor(0x00BFFF)
+    .setTimestamp(endDate);
+  const files = [];
+  if (fs.existsSync(BANNER_PATH)) {
+    files.push(new AttachmentBuilder(BANNER_PATH, { name: 'banner_title.png' }));
+    embed.setImage('attachment://banner_title.png');
+  }
+
+  const message = await channel.send({ embeds: [embed], files });
+  let id;
   try {
-    const locked = await db.markTitleGiveawayCompleted(id);
+    id = await db.saveTitleGiveaway(
+      message.id, channel.id, endTime, prize, winners, giveaway_name, repeat, duration_ms
+    );
+  } catch (err) {
+    await message.delete().catch(cleanupError => {
+      console.error('Could not remove an unsaved title giveaway message:', cleanupError);
+    });
+    throw err;
+  }
+  const giveaway = { id, channel_id: channel.id, giveaway_name, prize, winners, repeat, duration_ms };
+  scheduleAt(endTime, () => concludeTitleGiveaway(channel.client, giveaway, channel));
+  try {
+    await message.react(ENTRY_EMOJI);
+  } catch (err) {
+    console.warn(`⚠️ Could not add the entry reaction to ${giveaway_name}:`, err);
+  }
+}
+
+async function concludeTitleGiveaway(client, giveaway, channel) {
+  const { id, giveaway_name: giveawayName, prize, winners: winnersCount, repeat, duration_ms } = giveaway;
+  let locked = false;
+  try {
+    locked = await db.markTitleGiveawayCompleted(id);
     if (!locked) return console.warn(`[WARN] Title giveaway ${id} already completed. Skipping.`);
 
+    channel ??= await client.channels.fetch(giveaway.channel_id).catch(() => null);
     const participantIDs = await db.getTitleGiveawayEntries(id);
     console.log(`[INFO] Concluding TITLE giveaway ID=${id} | entries=${participantIDs.length}`);
     if (!participantIDs.length) {
-      return channel.send(`🏷️ Title giveaway "**${giveawayName}**" ended, but no one entered.`);
+      await channel?.send(`🏷️ Title giveaway "**${giveawayName}**" ended, but no one entered.`);
+      return;
     }
 
     const pool = [...participantIDs];
     const winners = [];
-    while (winners.length < Math.min(winnersCount, pool.length)) {
+    const count = Math.min(winnersCount, pool.length);
+    while (winners.length < count) {
       winners.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
     }
 
-    // Title prizes are shop items, so winners receive the matching item.
-    const shopItem = await db.getAnyShopItemByName(prize);
-    if (!shopItem) {
-      return channel.send(`⚠️ **${giveawayName}** ended, but prize item "**${prize}**" no longer exists in the shop.`);
+    let prizeLabel;
+    if (!isNaN(prize)) {
+      const amount = parseInt(prize, 10);
+      for (const winnerId of winners) {
+        await db.updateWallet(winnerId, amount, {
+          eventType: 'earned', source: 'title_giveaway', metadata: { giveawayId: id },
+        });
+      }
+      prizeLabel = formatCurrency(amount);
+    } else {
+      const shopItem = await db.getAnyShopItemByName(prize);
+      if (!shopItem) {
+        await channel?.send(`⚠️ **${giveawayName}** ended, but prize item "**${prize}**" no longer exists in the shop.`);
+        return;
+      }
+      for (const winnerId of winners) await db.addItemToInventory(winnerId, shopItem.itemID);
+      prizeLabel = shopItem.name;
     }
-    for (const winnerId of winners) await db.addItemToInventory(winnerId, shopItem.itemID);
 
-    return channel.send(
-      `🏷️ **${giveawayName}** ended!\n` +
-      `Winners: ${winners.map(id => `<@${id}>`).join(', ')}\n` +
-      `Prize: **${shopItem.name}**`
-    );
+    if (channel) {
+      const summary = `🏷️ **${giveawayName}** ended!\nPrize: **${prizeLabel}**\n`;
+      for (let offset = 0; offset < winners.length; offset += 50) {
+        const mentions = winners.slice(offset, offset + 50).map(id => `<@${id}>`).join(', ');
+        await channel.send(`${offset === 0 ? summary : ''}Winners: ${mentions}`);
+      }
+    }
   } catch (err) {
     console.error(`❌ Error concluding title giveaway "${giveawayName}":`, err);
-    try { await channel.send(`⚠️ Error concluding "**${giveawayName}**". Check logs.`); } catch (_) {}
+    try { await channel?.send(`⚠️ Error concluding "**${giveawayName}**". Check logs.`); } catch (_) {}
+  } finally {
+    if (locked && channel && repeat > 0 && duration_ms > 0) {
+      try {
+        await startTitleGiveaway(channel, { ...giveaway, repeat: repeat - 1 }, Date.now() + duration_ms);
+      } catch (err) {
+        console.error(`❌ Could not repeat title giveaway "${giveawayName}":`, err);
+      }
+    }
   }
 }
 
@@ -101,9 +166,33 @@ module.exports = {
         { name: 'Minutes', value: 'minutes' },
         { name: 'Hours', value: 'hours' },
         { name: 'Days', value: 'days' }
-      )),
+      ))
+    .addIntegerOption(option => option
+      .setName('winners')
+      .setDescription('Number of winners per title giveaway')
+      .setMinValue(1)
+      .setRequired(true))
+    .addStringOption(option => option
+      .setName('prize')
+      .setDescription('Volt amount or shop item for each winner')
+      .setAutocomplete(true)
+      .setRequired(true))
+    .addIntegerOption(option => option
+      .setName('repeat')
+      .setDescription('Number of additional rounds per title giveaway')
+      .setMinValue(0)),
+
+  async autocomplete(interaction) {
+    const query = interaction.options.getFocused().toLowerCase();
+    const items = await db.getAllShopItems();
+    await interaction.respond(items
+      .filter(({ name }) => name.length <= 100 && name.toLowerCase().includes(query))
+      .slice(0, 25)
+      .map(({ name }) => ({ name, value: name })));
+  },
 
   async execute(interaction) {
+    const started = [];
     try {
       if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) {
         return interaction.reply({ content: '🚫 Only admins can start title giveaways.', ephemeral: true });
@@ -112,8 +201,12 @@ module.exports = {
       const durationValue = interaction.options.getInteger('duration');
       const timeUnit = interaction.options.getString('timeunit');
       const durationMs = durationToMs(durationValue, timeUnit);
-      if (!durationMs || durationValue <= 0) {
-        return interaction.reply({ content: '🚫 Duration must be a positive number.', ephemeral: true });
+      const winners = interaction.options.getInteger('winners');
+      const prize = interaction.options.getString('prize')?.trim();
+      const repeat = interaction.options.getInteger('repeat') ?? 0;
+      if (!Number.isSafeInteger(durationMs) || durationMs <= 0 || Date.now() + durationMs > 8.64e15 ||
+          !Number.isSafeInteger(winners) || winners <= 0 || !Number.isSafeInteger(repeat) || repeat < 0 || !prize) {
+        return interaction.reply({ content: '🚫 Enter a valid duration, winner count, prize, and repeat count.', ephemeral: true });
       }
 
       let configuredTitles;
@@ -125,67 +218,58 @@ module.exports = {
 
       await interaction.deferReply({ ephemeral: true });
 
-      // Validate the whole batch before posting, so bad setup cannot leave a partial set.
-      const missingShopItems = [];
-      for (const title of configuredTitles) {
-        if (!await db.getAnyShopItemByName(title.name)) missingShopItems.push(title.name);
+      if (!isNaN(prize)) {
+        if (!/^\d+$/.test(prize) || !Number.isSafeInteger(Number(prize)) || Number(prize) <= 0) {
+          return interaction.editReply('🚫 A Volt prize must be a positive whole number.');
+        }
+      } else if (!await db.getAnyShopItemByName(prize)) {
+        return interaction.editReply(`🚫 "${prize}" is not a valid shop item.`);
       }
-      if (missingShopItems.length) {
+
+      const destinations = await Promise.all(configuredTitles.map(async (title) => ({
+        title,
+        channel: await interaction.client.channels.fetch(title.channelId).catch(() => null),
+      })));
+      const hasBanner = fs.existsSync(BANNER_PATH);
+      const flags = PermissionsBitField.Flags;
+      const unavailable = destinations.filter(({ channel }) => {
+        if (!channel?.isSendable() || channel.guildId !== interaction.guildId) return true;
+        const required = [
+          flags.ViewChannel,
+          channel.isThread() ? flags.SendMessagesInThreads : flags.SendMessages,
+          flags.EmbedLinks,
+          flags.AddReactions,
+          flags.ReadMessageHistory,
+        ];
+        if (hasBanner) required.push(flags.AttachFiles);
+        return !channel.permissionsFor(interaction.client.user)?.has(required);
+      });
+      if (unavailable.length) {
         return interaction.editReply(
-          `🚫 These title prizes do not exist as shop items: ${missingShopItems.join(', ')}`
+          `🚫 Check the configured channels and bot permissions for: ${unavailable.map(({ title }) => title.env).join(', ')}`
         );
       }
 
-      const channel = await interaction.client.channels.fetch(interaction.channelId);
-      const bannerPath = path.join(__dirname, '../banner_title.png');
-      const hasBanner = fs.existsSync(bannerPath);
-      const started = [];
-
-      for (const title of configuredTitles) {
-        const endTime = Date.now() + durationMs;
-        const endDate = new Date(endTime);
-        const formattedEndDate = endDate.toUTCString().replace(' GMT', ' UTC');
-        const giveawayName = `${title.name} Title Giveaway`;
-        const embed = new EmbedBuilder()
-          .setTitle(`🏷️ Title Giveaway: ${title.name}`)
-          .setDescription(
-            `Prize: **${title.name}**\nWinners: **${title.winners}**\n` +
-            `⏳ Ends at **${formattedEndDate}**\n\nReact with ${ENTRY_EMOJI} to enter!`
-          )
-          .setColor(0x00BFFF)
-          .setTimestamp(endDate);
-
-        const files = [];
-        if (hasBanner) {
-          files.push(new AttachmentBuilder(bannerPath, { name: 'banner_title.png' }));
-          embed.setImage('attachment://banner_title.png');
-        }
-
-        const message = await channel.send({ embeds: [embed], files });
-        try { await message.react(ENTRY_EMOJI); } catch (err) {
-          console.warn(`⚠️ Could not add the entry reaction to ${giveawayName}:`, err?.message || err);
-        }
-        const id = await db.saveTitleGiveaway(
-          message.id, message.channel.id, endTime, title.name, title.winners, giveawayName, 0
-        );
-
-        started.push(title.name);
-        console.log(`[INFO] TITLE giveaway started: "${giveawayName}" | ID=${id} | Winners=${title.winners} | Ends=${formattedEndDate}`);
-        scheduleAt(endTime, () => concludeTitleGiveaway({
-          id, channel, giveawayName, prize: title.name, winnersCount: title.winners,
-        }));
+      const endTime = Date.now() + durationMs;
+      for (const { title, channel } of destinations) {
+        await startTitleGiveaway(channel, {
+          giveaway_name: `Title Giveaway: ${title.name}`, prize, winners, repeat, duration_ms: durationMs,
+        }, endTime);
+        started.push(`${title.name} → <#${channel.id}>`);
       }
 
       return interaction.editReply(
-        `✅ Started ${started.length} title giveaways for ${durationValue} ${timeUnit}: ${started.join(', ')}.`
+        `✅ Started ${started.length} title giveaways for ${durationValue} ${timeUnit}.\n${started.join('\n')}`
       );
     } catch (err) {
       console.error('❌ title-giveaway execute() fatal error:', err);
-      const content = `🚫 Failed to start the title giveaways: ${err.message || 'Unknown error'}`;
+      const progress = started.length ? `\nAlready started:\n${started.join('\n')}` : '';
+      const content = `🚫 Could not finish starting the title giveaways: ${err.message || err}${progress}`;
       if (interaction.deferred || interaction.replied) return interaction.editReply(content);
       return interaction.reply({ content, ephemeral: true });
     }
   },
 
+  concludeTitleGiveaway,
   _test: { TITLE_CONFIG, durationToMs, readConfiguredTitles },
 };
