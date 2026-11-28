@@ -1081,6 +1081,13 @@ setInterval(syncAndRewardVoiceAttendance, 15_000);
 const triviaQuestions = require('./questions.json');
 const MS_IN_24_HOURS = 86400000;
 const MS_IN_HOUR = 60 * 60 * 1000;
+const MS_IN_MINUTE = 60 * 1000;
+const TRIVIA_TRANSMISSION_GIF_PATH = path.join(
+  __dirname,
+  'website',
+  'public',
+  'Cyberpunk_Robot_Incoming_Transmission.gif'
+);
 const configuredTriviaTimeoutHours = process.env.TRIVIA_TIMEOUT_HOURS?.trim() ?? '';
 const parsedTriviaTimeoutHours = Number(configuredTriviaTimeoutHours || 0);
 const isTriviaTimeoutValid = Number.isFinite(parsedTriviaTimeoutHours) && parsedTriviaTimeoutHours >= 0;
@@ -1092,7 +1099,11 @@ const triviaAskedToday = new Set();
 const triviaUserTimeouts = new Map();
 let triviaCountToday = 0;
 let activeCollector = null;
-let triviaInProgress = false; // NEW: track if a question is active
+let triviaInProgress = false;
+let triviaQueued = false;
+let scheduledTriviaTimer = null;
+let queuedTransmissionMessage = null;
+let activeTriviaCleanupMessages = [];
 
 if (!isTriviaTimeoutValid) {
   console.warn('⚠️ TRIVIA_TIMEOUT_HOURS must be zero or a positive number; trivia user timeout is disabled.');
@@ -1136,13 +1147,73 @@ function getRandomTrivia() {
 }
 
 /**
+ * Read the random scheduling window from the environment.
+ */
+function getTriviaDelayRange() {
+  const rawMin = process.env.TRIVIA_MIN_DELAY_MINUTES?.trim() ?? '';
+  const rawMax = process.env.TRIVIA_MAX_DELAY_MINUTES?.trim() ?? '';
+  const configuredMin = Number(rawMin);
+  const configuredMax = Number(rawMax);
+  const isMinValid = rawMin !== '' && Number.isFinite(configuredMin) && configuredMin >= 0;
+  const minMinutes = isMinValid ? configuredMin : 5;
+  const isMaxValid = rawMax !== '' && Number.isFinite(configuredMax) && configuredMax >= minMinutes;
+  const maxMinutes = isMaxValid
+    ? configuredMax
+    : Math.max(minMinutes, 15);
+
+  if (!isMinValid) {
+    console.warn('⚠️ TRIVIA_MIN_DELAY_MINUTES must be zero or a positive number; using 5 minutes.');
+  }
+  if (!isMaxValid) {
+    console.warn('⚠️ TRIVIA_MAX_DELAY_MINUTES must be at least TRIVIA_MIN_DELAY_MINUTES; using the fallback range.');
+  }
+
+  return {
+    minMs: minMinutes * MS_IN_MINUTE,
+    maxMs: maxMinutes * MS_IN_MINUTE,
+  };
+}
+
+function getRandomDelay(minMs, maxMs) {
+  return Math.floor(minMs + Math.random() * (maxMs - minMs + 1));
+}
+
+function wait(milliseconds) {
+  return new Promise(resolve => setTimeout(resolve, milliseconds));
+}
+
+async function deleteTriviaSetupMessages(messages) {
+  const uniqueMessages = [...new Map(
+    messages.filter(Boolean).map(message => [message.id, message])
+  ).values()];
+
+  await Promise.allSettled(uniqueMessages.map(async message => {
+    if (message.deletable === false) return;
+    await message.delete();
+  }));
+}
+
+async function sendTriviaTransmission(channel) {
+  const attachmentName = path.basename(TRIVIA_TRANSMISSION_GIF_PATH);
+  return channel.send({
+    embeds: [{
+      color: 0x00e5ff,
+      title: '📡 Incoming Transmission',
+      description: 'Trivia question from Solaria Prime inbound.',
+      image: { url: `attachment://${attachmentName}` },
+    }],
+    files: [{ attachment: TRIVIA_TRANSMISSION_GIF_PATH, name: attachmentName }],
+  });
+}
+
+/**
  * Schedule the *next* trivia question (one at a time)
  */
-function scheduleNextTriviaQuestion() {
+async function scheduleNextTriviaQuestion() {
   const maxPerDay = parseInt(process.env.TRIVIA_QUESTIONS_PER_DAY, 10) || 3;
 
-  if (triviaInProgress) {
-    console.log('⏳ Trivia already in progress; not scheduling another.');
+  if (triviaInProgress || triviaQueued) {
+    console.log('⏳ Trivia already in progress or queued; not scheduling another.');
     return;
   }
 
@@ -1151,30 +1222,37 @@ function scheduleNextTriviaQuestion() {
     return;
   }
 
-  const msUntilMidnight = getMsUntilMidnightEST();
-  if (msUntilMidnight <= 0) {
-    console.log('⏰ Past midnight EST; not scheduling more trivia today.');
-    return;
+  triviaQueued = true;
+
+  try {
+    const channel = await client.channels.fetch(process.env.TRIVIA_CHANNEL_ID);
+    if (!channel || typeof channel.send !== 'function') {
+      throw new Error('Trivia channel was not found or is not text-based.');
+    }
+
+    queuedTransmissionMessage = await sendTriviaTransmission(channel);
+    const { minMs, maxMs } = getTriviaDelayRange();
+    const delay = getRandomDelay(minMs, maxMs);
+    console.log(`📡 Trivia #${triviaCountToday + 1} queued; arriving in ${formatDuration(delay)}.`);
+
+    scheduledTriviaTimer = setTimeout(() => {
+      scheduledTriviaTimer = null;
+      triviaQueued = false;
+      const transmissionMessage = queuedTransmissionMessage;
+      queuedTransmissionMessage = null;
+      void askTriviaQuestion(channel, transmissionMessage);
+    }, delay);
+  } catch (error) {
+    triviaQueued = false;
+    console.error('⚠️ Unable to queue the next trivia question:', error);
   }
-
-  // Spread remaining questions somewhat evenly until midnight
-  const remainingQuestions = maxPerDay - triviaCountToday;
-  const avgGap = msUntilMidnight / remainingQuestions;
-
-  // Random delay between 0.5x and 1.5x the average gap, min 1 min
-  const minDelay = Math.max(60_000, avgGap * 0.5);
-  const maxDelay = avgGap * 1.5;
-  const delay = Math.floor(minDelay + Math.random() * (maxDelay - minDelay));
-
-  setTimeout(() => askTriviaQuestion(), delay);
 }
 
 /**
  * Ask a trivia question and wait for an answer
  */
-async function askTriviaQuestion() {
+async function askTriviaQuestion(channel, transmissionMessage) {
   const rewardAmount = parseInt(process.env.TRIVIA_REWARD_AMOUNT, 10) || 50;
-  const channel = await client.channels.fetch(process.env.TRIVIA_CHANNEL_ID);
   if (!channel) {
     triviaInProgress = false;
     return console.error("⚠️ Trivia channel not found.");
@@ -1183,6 +1261,7 @@ async function askTriviaQuestion() {
   const trivia = getRandomTrivia();
   if (!trivia) {
     triviaInProgress = false;
+    await deleteTriviaSetupMessages([transmissionMessage]);
     return console.warn("⚠️ No unused trivia questions left today.");
   }
 
@@ -1196,8 +1275,19 @@ async function askTriviaQuestion() {
     activeCollector = null;
   }
 
+  const setupMessages = [transmissionMessage];
+  activeTriviaCleanupMessages = setupMessages;
+  for (const count of [3, 2, 1]) {
+    const countdownMessage = await channel.send(`**${count}...**`);
+    setupMessages.push(countdownMessage);
+    await wait(1000);
+  }
+
   await channel.send(`🎲 Trivia Time! First to answer correctly wins ${rewardAmount} Volts:\n**${trivia.question}**`);
   console.log(`🧠 Trivia #${triviaCountToday} asked: ${trivia.question}`);
+
+  const usersWhoReplied = new Set();
+  let winnerClaimed = false;
 
   const collector = channel.createMessageCollector({
     filter: msg => !msg.author.bot && !isTriviaUserTimedOut(msg.author.id),
@@ -1209,18 +1299,30 @@ async function askTriviaQuestion() {
   activeCollector = collector;
 
   collector.on('collect', async msg => {
+    if (winnerClaimed || usersWhoReplied.has(msg.author.id)) return;
+    usersWhoReplied.add(msg.author.id);
+
     const userAnswer = msg.content.toLowerCase().trim();
     const acceptedAnswers = trivia.answers || [trivia.answer];
     const isCorrect = acceptedAnswers.some(ans => userAnswer.includes(ans.toLowerCase()));
 
     if (isCorrect) {
+      winnerClaimed = true;
       if (triviaTimeoutMs > 0) {
         triviaUserTimeouts.set(msg.author.id, Date.now() + triviaTimeoutMs);
       }
       collector.stop('answered');
-      await updateWallet(msg.author.id, rewardAmount, { eventType: 'earned', source: 'trivia' });
-      await channel.send(`✅ Correct! ${msg.author} wins ${rewardAmount} Volts!`);
-      console.log(`🏆 ${msg.author.tag} won trivia #${triviaCountToday} (+${rewardAmount} Volts)`);
+      await deleteTriviaSetupMessages(setupMessages);
+      if (activeTriviaCleanupMessages === setupMessages) activeTriviaCleanupMessages = [];
+      try {
+        await updateWallet(msg.author.id, rewardAmount, { eventType: 'earned', source: 'trivia' });
+        await channel.send(`✅ Correct! ${msg.author} wins ${rewardAmount} Volts!`);
+        console.log(`🏆 ${msg.author.tag} won trivia #${triviaCountToday} (+${rewardAmount} Volts)`);
+      } catch (error) {
+        console.error(`❌ Failed to finish trivia reward for ${msg.author.tag}:`, error);
+      } finally {
+        void scheduleNextTriviaQuestion();
+      }
     }
   });
 
@@ -1230,6 +1332,7 @@ async function askTriviaQuestion() {
 
     if (reason === 'answered') {
       console.log(`🎉 Trivia #${triviaCountToday} answered correctly.`);
+      return;
     } else if (reason === 'reset') {
       console.log("🔁 Trivia collector stopped due to daily reset.");
       // Reset handler will schedule the next day's questions
@@ -1238,8 +1341,8 @@ async function askTriviaQuestion() {
       console.log(`❌ Trivia collector ended with reason: ${reason}`);
     }
 
-    // Only *now* do we consider the next question
-    scheduleNextTriviaQuestion();
+    // Only *now* do we consider the next question.
+    void scheduleNextTriviaQuestion();
   });
 }
 
@@ -1258,21 +1361,34 @@ function scheduleTriviaReset() {
       activeCollector = null;
     }
 
+    if (scheduledTriviaTimer) {
+      clearTimeout(scheduledTriviaTimer);
+      scheduledTriviaTimer = null;
+    }
+
+    const staleSetupMessages = [queuedTransmissionMessage, ...activeTriviaCleanupMessages];
+    queuedTransmissionMessage = null;
+    activeTriviaCleanupMessages = [];
+    void deleteTriviaSetupMessages(staleSetupMessages);
+
     triviaInProgress = false;
+    triviaQueued = false;
 
     console.log("🔄 Trivia reset for new day.");
 
     // Kick off the new day's chain of questions
-    scheduleNextTriviaQuestion();
+    void scheduleNextTriviaQuestion();
 
     // Schedule the next midnight reset
     scheduleTriviaReset();
   }, delay);
 }
 
-// 🟢 Start trivia loop on bot start
-scheduleNextTriviaQuestion(); // start today's chain
-scheduleTriviaReset();
+// 🟢 Start trivia loop once Discord is ready so the queue transmission can be posted.
+client.once('clientReady', () => {
+  void scheduleNextTriviaQuestion();
+  scheduleTriviaReset();
+});
 
 // ==========================
 // 🚫 BANLIST – IGNORE ALL EVENTS FROM BANNED USERS
