@@ -1,6 +1,6 @@
 // bot.js
 require('dotenv').config();
-const { Client, GatewayIntentBits, Partials, Collection } = require('discord.js');
+const { Client, GatewayIntentBits, Partials, Collection, MessageType } = require('discord.js');
 const fs = require('fs');
 const path = require('path');
 const util = require('util');
@@ -1104,6 +1104,7 @@ let triviaQueued = false;
 let scheduledTriviaTimer = null;
 let queuedTransmissionMessage = null;
 let activeTriviaCleanupMessages = [];
+let triviaDayGeneration = 0;
 
 if (!isTriviaTimeoutValid) {
   console.warn('⚠️ TRIVIA_TIMEOUT_HOURS must be zero or a positive number; trivia user timeout is disabled.');
@@ -1133,7 +1134,7 @@ function getMsUntilMidnightEST() {
   const now = new Date();
   const midnightEST = new Date(now.toISOString().split('T')[0] + 'T05:00:00.000Z');
   let msUntilMidnight = midnightEST.getTime() - now.getTime();
-  if (msUntilMidnight < 0) msUntilMidnight += MS_IN_24_HOURS;
+  if (msUntilMidnight <= 0) msUntilMidnight += MS_IN_24_HOURS;
   return msUntilMidnight;
 }
 
@@ -1193,13 +1194,18 @@ async function deleteTriviaSetupMessages(messages) {
   }));
 }
 
-async function sendTriviaTransmission(channel) {
+async function sendTriviaTransmission(channel, rewardAmount) {
   const attachmentName = path.basename(TRIVIA_TRANSMISSION_GIF_PATH);
   return channel.send({
     embeds: [{
       color: 0x00e5ff,
       title: '📡 Incoming Transmission',
       description: 'Trivia question from Solaria Prime inbound.',
+      fields: [{
+        name: 'How to play',
+        value: 'After the countdown, use Discord’s **Reply** on the trivia question to submit your answer. ' +
+          `Only your first reply counts. The first correct reply wins **${rewardAmount} Volts**.`,
+      }],
       image: { url: `attachment://${attachmentName}` },
     }],
     files: [{ attachment: TRIVIA_TRANSMISSION_GIF_PATH, name: attachmentName }],
@@ -1207,9 +1213,9 @@ async function sendTriviaTransmission(channel) {
 }
 
 /**
- * Schedule the *next* trivia question (one at a time)
+ * Pace incoming transmissions across the remaining daily question slots.
  */
-async function scheduleNextTriviaQuestion() {
+function scheduleNextTriviaQuestion() {
   const maxPerDay = parseInt(process.env.TRIVIA_QUESTIONS_PER_DAY, 10) || 3;
 
   if (triviaInProgress || triviaQueued) {
@@ -1222,28 +1228,52 @@ async function scheduleNextTriviaQuestion() {
     return;
   }
 
-  triviaQueued = true;
+  const { minMs, maxMs } = getTriviaDelayRange();
+  const questionDelay = getRandomDelay(minMs, maxMs);
+  const timeUntilReset = getMsUntilMidnightEST();
+  const latestTransmissionDelay = timeUntilReset - questionDelay - 3_000;
+  if (latestTransmissionDelay < MS_IN_MINUTE) return;
 
+  const remainingQuestions = maxPerDay - triviaCountToday;
+  const averageGap = timeUntilReset / remainingQuestions;
+  const maxDelay = Math.min(latestTransmissionDelay, Math.max(MS_IN_MINUTE, Math.floor(averageGap * 1.5)));
+  const minDelay = Math.min(maxDelay, Math.max(MS_IN_MINUTE, Math.floor(averageGap * 0.5)));
+  const transmissionDelay = getRandomDelay(minDelay, maxDelay);
+  const dayGeneration = triviaDayGeneration;
+
+  triviaQueued = true;
+  console.log(`⏳ Next trivia transmission scheduled in ${formatDuration(transmissionDelay)}.`);
+  scheduledTriviaTimer = setTimeout(() => {
+    scheduledTriviaTimer = null;
+    void postQueuedTriviaTransmission(questionDelay, dayGeneration);
+  }, transmissionDelay);
+}
+
+async function postQueuedTriviaTransmission(questionDelay, dayGeneration) {
   try {
     const channel = await client.channels.fetch(process.env.TRIVIA_CHANNEL_ID);
+    if (dayGeneration !== triviaDayGeneration) return;
     if (!channel || typeof channel.send !== 'function') {
       throw new Error('Trivia channel was not found or is not text-based.');
     }
 
-    queuedTransmissionMessage = await sendTriviaTransmission(channel);
-    const { minMs, maxMs } = getTriviaDelayRange();
-    const delay = getRandomDelay(minMs, maxMs);
-    console.log(`📡 Trivia #${triviaCountToday + 1} queued; arriving in ${formatDuration(delay)}.`);
+    const rewardAmount = parseInt(process.env.TRIVIA_REWARD_AMOUNT, 10) || 50;
+    const transmissionMessage = await sendTriviaTransmission(channel, rewardAmount);
+    if (dayGeneration !== triviaDayGeneration) {
+      await deleteTriviaSetupMessages([transmissionMessage]);
+      return;
+    }
+    queuedTransmissionMessage = transmissionMessage;
+    console.log(`📡 Trivia #${triviaCountToday + 1} queued; arriving in ${formatDuration(questionDelay)}.`);
 
     scheduledTriviaTimer = setTimeout(() => {
       scheduledTriviaTimer = null;
       triviaQueued = false;
-      const transmissionMessage = queuedTransmissionMessage;
       queuedTransmissionMessage = null;
-      void askTriviaQuestion(channel, transmissionMessage);
-    }, delay);
+      void askTriviaQuestion(channel, transmissionMessage, rewardAmount);
+    }, questionDelay);
   } catch (error) {
-    triviaQueued = false;
+    if (dayGeneration === triviaDayGeneration) triviaQueued = false;
     console.error('⚠️ Unable to queue the next trivia question:', error);
   }
 }
@@ -1251,8 +1281,7 @@ async function scheduleNextTriviaQuestion() {
 /**
  * Ask a trivia question and wait for an answer
  */
-async function askTriviaQuestion(channel, transmissionMessage) {
-  const rewardAmount = parseInt(process.env.TRIVIA_REWARD_AMOUNT, 10) || 50;
+async function askTriviaQuestion(channel, transmissionMessage, rewardAmount) {
   if (!channel) {
     triviaInProgress = false;
     return console.error("⚠️ Trivia channel not found.");
@@ -1283,14 +1312,16 @@ async function askTriviaQuestion(channel, transmissionMessage) {
     await wait(1000);
   }
 
-  await channel.send(`🎲 Trivia Time! First to answer correctly wins ${rewardAmount} Volts:\n**${trivia.question}**`);
+  const questionMessage = await channel.send(`🎲 **${trivia.question}**`);
   console.log(`🧠 Trivia #${triviaCountToday} asked: ${trivia.question}`);
 
   const usersWhoReplied = new Set();
   let winnerClaimed = false;
 
   const collector = channel.createMessageCollector({
-    filter: msg => !msg.author.bot && !isTriviaUserTimedOut(msg.author.id),
+    filter: msg => msg.type === MessageType.Reply &&
+      msg.reference?.messageId === questionMessage.id &&
+      !msg.author.bot && !isTriviaUserTimedOut(msg.author.id),
     // You might want something like 10–15 minutes here instead of 24h:
     // time: 15 * 60 * 1000,
     time: MS_IN_24_HOURS,
@@ -1353,6 +1384,7 @@ function scheduleTriviaReset() {
   const delay = getMsUntilMidnightEST();
 
   setTimeout(() => {
+    triviaDayGeneration++;
     triviaAskedToday.clear();
     triviaCountToday = 0;
 
@@ -1384,7 +1416,7 @@ function scheduleTriviaReset() {
   }, delay);
 }
 
-// 🟢 Start trivia loop once Discord is ready so the queue transmission can be posted.
+// 🟢 Start the trivia schedule once Discord is ready.
 client.once('clientReady', () => {
   void scheduleNextTriviaQuestion();
   scheduleTriviaReset();
