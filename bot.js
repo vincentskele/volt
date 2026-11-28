@@ -557,7 +557,8 @@ client.on('messageReactionRemove', async (reaction, user) => {
 // 🏷️ TITLE GIVEAWAY CONCLUDE + RECOVERY
 // =========================================
 
-const { concludeTitleGiveaway } = require('./commands/giveaway/title-giveaway');
+const { scheduleTitleGiveaway } = require('./commands/giveaway/title-giveaway');
+let titleGiveawayRecoveryFinished = false;
 
 client.once('clientReady', async () => {
   try {
@@ -565,14 +566,16 @@ client.once('clientReady', async () => {
     console.debug(`Restoring ${pending.length} pending title giveaways.`);
     for (const giveaway of pending) {
       await syncTitleGiveawayEntries(giveaway);
-      scheduleAt(giveaway.end_time, () => concludeTitleGiveaway(client, giveaway));
+      scheduleTitleGiveaway(client, giveaway);
     }
   } catch (err) {
     console.error('❌ Could not restore title giveaways:', err);
+  } finally {
+    titleGiveawayRecoveryFinished = true;
   }
 });
 
-// Check every 60 seconds for newly-created web UI giveaways/raffles and schedule them.
+// Check every 60 seconds for newly-created web giveaways and raffles.
 setInterval(async () => {
   try {
     const [activeGiveaways, activeRaffles] = await Promise.all([
@@ -589,6 +592,17 @@ setInterval(async () => {
     }
   } catch (error) {
     console.error('⚠️ Error polling giveaways/raffles:', error);
+  }
+}, 60_000);
+
+setInterval(async () => {
+  if (!client.isReady() || !titleGiveawayRecoveryFinished) return;
+  try {
+    for (const giveaway of await getPendingTitleGiveaways()) {
+      scheduleTitleGiveaway(client, giveaway);
+    }
+  } catch (err) {
+    console.error('⚠️ Error polling title giveaways:', err);
   }
 }, 60_000);
 

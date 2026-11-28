@@ -10,6 +10,7 @@ const { formatCurrency } = require('../../points');
 const ENTRY_EMOJI = '🏷️';
 const LONG_TIMEOUT_MAX = 2_147_483_647;
 const BANNER_PATH = path.join(__dirname, '../banner_title.png');
+const scheduledTitleGiveaways = new Set();
 const TITLE_CONFIG = [
   { name: 'Drone', env: 'DRONE' },
   { name: 'Administrator', env: 'ADMINISTRATOR' },
@@ -51,7 +52,7 @@ function readConfiguredTitles(env = process.env) {
   return titles;
 }
 
-async function startTitleGiveaway(channel, { giveaway_name, prize, winners, repeat, duration_ms }, endTime) {
+async function postTitleGiveaway(channel, { giveaway_name, prize, winners, repeat, duration_ms }, endTime) {
   const endDate = new Date(endTime);
   const embed = new EmbedBuilder()
     .setTitle(`🏷️ ${giveaway_name}`)
@@ -79,13 +80,42 @@ async function startTitleGiveaway(channel, { giveaway_name, prize, winners, repe
     });
     throw err;
   }
-  const giveaway = { id, channel_id: channel.id, giveaway_name, prize, winners, repeat, duration_ms };
-  scheduleAt(endTime, () => concludeTitleGiveaway(channel.client, giveaway, channel));
+  let reactionAdded = false;
   try {
     await message.react(ENTRY_EMOJI);
+    reactionAdded = true;
   } catch (err) {
     console.warn(`⚠️ Could not add the entry reaction to ${giveaway_name}:`, err);
   }
+  return { id, channel_id: channel.id, end_time: endTime, giveaway_name, prize, winners, repeat, duration_ms, reactionAdded };
+}
+
+function scheduleTitleGiveaway(client, giveaway, channel) {
+  if (scheduledTitleGiveaways.has(giveaway.id)) return;
+  scheduledTitleGiveaways.add(giveaway.id);
+  scheduleAt(giveaway.end_time, async () => {
+    try {
+      await concludeTitleGiveaway(client, giveaway, channel);
+    } finally {
+      scheduledTitleGiveaways.delete(giveaway.id);
+    }
+  });
+}
+
+async function startTitleGiveaway(channel, settings, endTime) {
+  const giveaway = await postTitleGiveaway(channel, settings, endTime);
+  scheduleTitleGiveaway(channel.client, giveaway, channel);
+}
+
+async function validateTitleGiveawayPrize(prize) {
+  if (!isNaN(prize)) {
+    if (!/^\d+$/.test(prize) || !Number.isSafeInteger(Number(prize)) || Number(prize) <= 0) {
+      return 'A Volt prize must be a positive whole number.';
+    }
+  } else if (!await db.getAnyShopItemByName(prize)) {
+    return `"${prize}" is not a valid shop item.`;
+  }
+  return null;
 }
 
 async function concludeTitleGiveaway(client, giveaway, channel) {
@@ -218,13 +248,8 @@ module.exports = {
 
       await interaction.deferReply({ ephemeral: true });
 
-      if (!isNaN(prize)) {
-        if (!/^\d+$/.test(prize) || !Number.isSafeInteger(Number(prize)) || Number(prize) <= 0) {
-          return interaction.editReply('🚫 A Volt prize must be a positive whole number.');
-        }
-      } else if (!await db.getAnyShopItemByName(prize)) {
-        return interaction.editReply(`🚫 "${prize}" is not a valid shop item.`);
-      }
+      const prizeError = await validateTitleGiveawayPrize(prize);
+      if (prizeError) return interaction.editReply(`🚫 ${prizeError}`);
 
       const destinations = await Promise.all(configuredTitles.map(async (title) => ({
         title,
@@ -271,5 +296,9 @@ module.exports = {
   },
 
   concludeTitleGiveaway,
+  scheduleTitleGiveaway,
+  postTitleGiveaway,
+  readConfiguredTitles,
+  validateTitleGiveawayPrize,
   _test: { TITLE_CONFIG, durationToMs, readConfiguredTitles },
 };

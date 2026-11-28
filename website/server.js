@@ -7,9 +7,14 @@ const cors = require('cors');
 const sqlite3 = require('sqlite3').verbose();
 const fs = require('fs'); // Needed to read the console.json file
 const multer = require("multer");
-const { EmbedBuilder } = require("discord.js");
+const { ChannelType, EmbedBuilder, REST, Routes } = require("discord.js");
 const { points, formatCurrency } = require("../points");
 const dbHelpers = require("../db");
+const {
+  postTitleGiveaway,
+  readConfiguredTitles,
+  validateTitleGiveawayPrize,
+} = require('../commands/giveaway/title-giveaway');
 const { initializeAnalytics } = require('../analytics');
 const { resolveAnalyticsRange } = require('../analytics-range');
 const roboCheckAccountStore = require(path.resolve(__dirname, '..', '..', 'robo-check', 'src', 'accountStore.js'));
@@ -2192,37 +2197,98 @@ app.post('/api/admin/title-giveaways/create', authenticateToken, requireAdmin, a
   const {
     giveaway_name,
     prize,
-    winners,
+    winners = 1,
     end_time,
-    repeat,
+    repeat = 0,
   } = req.body || {};
 
   const name = String(giveaway_name || '').trim();
   const finalPrize = String(prize || '').trim();
-  const finalWinners = Number(winners) || 1;
-  const finalEnd = Number(end_time) || (Date.now() + 24 * 60 * 60 * 1000);
-  const finalRepeat = Number(repeat) || 0;
-
-  if (!name || !finalPrize) {
-    return res.status(400).json({ message: 'Name and prize are required.' });
+  const finalWinners = Number(winners);
+  const now = Date.now();
+  const finalEnd = Number(end_time ?? now + 86_400_000);
+  const finalRepeat = Number(repeat);
+  if (!name || name.length > 200 || !finalPrize || finalPrize.length > 100 ||
+      !Number.isSafeInteger(finalWinners) || finalWinners < 1 ||
+      !Number.isSafeInteger(finalRepeat) || finalRepeat < 0 ||
+      !Number.isSafeInteger(finalEnd) || finalEnd <= now || finalEnd > 8.64e15) {
+    return res.status(400).json({ message: 'Enter a valid name, prize, winner count, duration, and repeat count.' });
   }
 
+  let titles;
   try {
-    const messageId = `admin-${Date.now()}`;
-    const channelId = process.env.SUBMISSION_CHANNEL_ID || 'admin';
-    await dbRun(
-      `INSERT INTO title_giveaways (message_id, channel_id, end_time, prize, winners, giveaway_name, repeat, is_completed)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
-      [messageId, channelId, finalEnd, finalPrize, finalWinners, name, finalRepeat]
-    );
-    await logAdminChange(req.user.userId, 'Title Giveaway created', [
-      `Name: "${name}"`,
-      `Prize: "${finalPrize}"`,
-      `Winners: ${finalWinners}`,
-      `End: ${finalEnd}`,
-      `Repeat: ${finalRepeat}`,
+    titles = readConfiguredTitles();
+  } catch (err) {
+    return res.status(400).json({ message: err.message });
+  }
+
+  const created = [];
+  const missingReactions = [];
+  try {
+    const prizeError = await validateTitleGiveawayPrize(finalPrize);
+    if (prizeError) return res.status(400).json({ message: prizeError });
+    if (!VOLT_BOT_TOKEN) return res.status(503).json({ message: 'The Volt bot token is not configured.' });
+    const discord = new REST({ version: '10' }).setToken(VOLT_BOT_TOKEN);
+    const postableTypes = new Set([
+      ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildVoice, ChannelType.GuildStageVoice,
+      ChannelType.AnnouncementThread, ChannelType.PublicThread, ChannelType.PrivateThread,
     ]);
-    return res.json({ message: 'Title giveaway created.' });
+    const destinations = await Promise.all(titles.map(async title => ({
+      title,
+      channel: await discord.get(Routes.channel(title.channelId)).catch(() => null),
+    })));
+    const guildId = process.env.GUILD_ID?.trim() || destinations.find(({ channel }) => channel?.guild_id)?.channel.guild_id;
+    const invalid = destinations.filter(({ channel }) =>
+      !channel?.guild_id || channel.guild_id !== guildId || !postableTypes.has(channel.type)
+    );
+    if (invalid.length) {
+      const names = invalid.map(({ title }) => title.env).join(', ');
+      return res.status(400).json({ message: `Check the configured Discord channels for ${names}.` });
+    }
+
+    for (const { title, channel } of destinations) {
+      const channelId = channel.id;
+      try {
+        const giveaway = await postTitleGiveaway({
+          id: channelId,
+          async send({ embeds, files }) {
+            const message = await sendVoltBotMessage(channelId, {
+              embeds,
+              files: files.map(file => ({ path: file.attachment, name: file.name })),
+            });
+            return {
+              id: message.id,
+              react: emoji => addVoltBotReaction(channelId, message.id, emoji),
+              delete: () => discord.delete(Routes.channelMessage(channelId, message.id)),
+            };
+          },
+        }, {
+          giveaway_name: `${name} — ${title.name}`,
+          prize: finalPrize,
+          winners: finalWinners,
+          repeat: finalRepeat,
+          duration_ms: finalEnd - now,
+        }, finalEnd);
+        created.push(title.name);
+        if (!giveaway.reactionAdded) missingReactions.push(title.name);
+      } catch (err) {
+        console.error(`Error posting title giveaway to ${title.env}:`, err);
+        const posted = created.length ? ` Already posted: ${created.join(', ')}.` : '';
+        return res.status(502).json({
+          message: `Could not post the ${title.name} giveaway. Check the bot's channel permissions.${posted}`,
+          created,
+        });
+      }
+    }
+
+    await logAdminChange(req.user.userId, 'Title Giveaways created', [
+      `Name: "${name}"`, `Prize: "${finalPrize}"`, `Winners per title: ${finalWinners}`,
+      `End: ${finalEnd}`, `Repeats per title: ${finalRepeat}`,
+    ]).catch(err => console.error('Error logging title giveaway creation:', err));
+    const reactionWarning = missingReactions.length
+      ? ` Could not add 🏷️ in ${missingReactions.join(', ')}. Check the bot's Add Reactions permission or add it manually.`
+      : '';
+    return res.json({ message: `Posted ${created.length} title giveaways to Discord.${reactionWarning}`, created });
   } catch (err) {
     console.error('Error creating title giveaway:', err);
     return res.status(500).json({ message: 'Failed to create title giveaway.' });

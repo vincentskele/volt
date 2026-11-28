@@ -2553,7 +2553,7 @@ async function getPendingTitleGiveaways() {
   if (schemaError) throw schemaError;
   return new Promise((resolve, reject) => {
     db.all(
-      'SELECT * FROM title_giveaways WHERE is_completed = 0',
+      "SELECT * FROM title_giveaways WHERE is_completed = 0 AND message_id NOT LIKE 'admin-%'",
       [],
       (err, rows) => {
         if (err) reject(err);

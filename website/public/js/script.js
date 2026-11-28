@@ -2777,18 +2777,18 @@ async function loadAdminTitleGiveaways() {
   createRow.className = 'admin-actions';
   const createBtn = document.createElement('button');
   createBtn.className = 'btn';
-  createBtn.textContent = 'Create Title Giveaway';
+  createBtn.textContent = 'Create 9 Title Giveaways';
   createRow.appendChild(createBtn);
   list.appendChild(createRow);
   createBtn.addEventListener('click', async () => {
     const shopItems = await getAdminShopItems(token);
     buildPrizeDurationModal({
-      title: 'Create Title Giveaway',
+      title: 'Create 9 Discord Title Giveaways',
       fields: [
-        { key: 'giveaway_name', label: 'Name', value: '' },
+        { key: 'giveaway_name', label: 'Shared giveaway name', value: '' },
         { key: 'prize', label: 'Prize (shop item or Volts)', value: '', type: 'prize', placeholder: 'Item name or Volt amount' },
-        { key: 'winners', label: 'Winners', value: 1 },
-        { key: 'repeat', label: 'Repeat (0/1)', value: 0 },
+        { key: 'winners', label: 'Winners per title', value: 1 },
+        { key: 'repeat', label: 'Additional rounds per title', value: 0 },
       ],
       durationValue: 1,
       durationUnit: 'days',
@@ -2803,7 +2803,7 @@ async function loadAdminTitleGiveaways() {
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify(payload),
         });
-        if (result.ok) loadAdminTitleGiveaways();
+        if (result.ok || result.payload?.created?.length) loadAdminTitleGiveaways();
       },
     });
   });
