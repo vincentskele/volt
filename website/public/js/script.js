@@ -48,6 +48,8 @@
   let adminStatusPromise = null;
   let analyticsSourceChart = null;
   let currentReviewType = 'weekly';
+  let currentReviewPeriod = null;
+  let currentReviewScheduledAt = null;
 
   function getAuthToken() {
     return localStorage.getItem('token') || '';
@@ -1588,6 +1590,41 @@ function updateReviewCharacterCount() {
   if (draft && count) count.textContent = `${draft.value.length.toLocaleString()} / 2,000`;
 }
 
+function formatReviewTime(timestamp, timeZone) {
+  if (!timestamp) return '';
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZoneName: 'short',
+  }).format(new Date(Number(timestamp) * 1000));
+}
+
+async function loadReviewQueue() {
+  const queue = document.getElementById('reviewQueue');
+  if (!queue) return;
+  try {
+    const response = await fetch('/api/admin/reviews/queue', { headers: getAuthHeaders() });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.message || 'Could not load queue.');
+    const active = (payload.announcements || []).filter((item) => item.status !== 'sent').slice(0, 5);
+    if (!active.length) {
+      queue.innerHTML = '<span class="analytics-muted">No announcements currently queued.</span>';
+      return;
+    }
+    queue.innerHTML = `<strong>Announcement queue</strong>${active.map((item) => {
+      const when = formatReviewTime(item.scheduledAt, payload.timeZone);
+      const error = item.lastError ? ` — ${escapeHtml(item.lastError)}` : '';
+      return `<div class="review-queue-item"><span>${escapeHtml(analyticsLabel(item.type))}</span><span>${escapeHtml(item.status)} · ${escapeHtml(when)}${error}</span></div>`;
+    }).join('')}`;
+  } catch (error) {
+    queue.innerHTML = `<span class="review-error">${escapeHtml(error.message || 'Could not load queue.')}</span>`;
+  }
+}
+
 async function generateReviewDraft(type) {
   const editor = document.getElementById('reviewEditor');
   const draft = document.getElementById('reviewDraft');
@@ -1603,12 +1640,19 @@ async function generateReviewDraft(type) {
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.message || 'Could not generate the review.');
     currentReviewType = payload.type;
+    currentReviewPeriod = payload.period;
+    currentReviewScheduledAt = payload.scheduledAt;
     draft.value = payload.content;
     editor.hidden = false;
     updateReviewCharacterCount();
-    status.textContent = payload.channelConfigured
-      ? 'Draft refreshed with current data. Edit the bracketed sections before sending.'
-      : 'Draft generated, but the announcement channel is not configured yet.';
+    const sendTime = formatReviewTime(payload.scheduledAt, payload.period.timeZone);
+    if (!payload.channelConfigured) {
+      status.textContent = 'Draft generated, but the announcement channel is not configured yet.';
+    } else if (payload.type === 'weekly') {
+      status.textContent = `Approval queues this for ${sendTime}. The generated statistics will refresh before sending. Add your notes under Highlights or below.`;
+    } else {
+      status.textContent = `Approval queues this for ${sendTime}.`;
+    }
     draft.focus();
   } catch (error) {
     status.classList.add('review-error');
@@ -1636,32 +1680,43 @@ function initializeAdminReviews() {
         return;
       }
       const hasPlaceholders = /\[(?:Add|Recognize)\b/i.test(content);
+      const scheduledLabel = currentReviewPeriod
+        ? formatReviewTime(currentReviewScheduledAt, currentReviewPeriod.timeZone)
+        : 'the standard send time';
       const confirmation = hasPlaceholders
-        ? 'This draft still contains bracketed placeholders. Send it to Discord anyway?'
-        : 'Send this announcement to Discord now?';
+        ? `This draft still contains bracketed placeholders. Approve and queue it for ${scheduledLabel} anyway?`
+        : `Approve and queue this announcement for ${scheduledLabel}?`;
       if (!window.confirm(confirmation)) return;
 
       sendButton.disabled = true;
       status.classList.remove('review-error');
-      status.textContent = 'Sending announcement…';
+      status.textContent = 'Approving announcement…';
       try {
-        const response = await fetch('/api/admin/reviews/send', {
+        const response = await fetch('/api/admin/reviews/queue', {
           method: 'POST',
           headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ type: currentReviewType, content }),
+          body: JSON.stringify({
+            type: currentReviewType,
+            content,
+            periodSince: currentReviewPeriod?.since,
+            periodUntil: currentReviewPeriod?.until,
+            scheduledAt: currentReviewScheduledAt,
+          }),
         });
         const payload = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(payload.message || 'Could not send the announcement.');
-        status.textContent = 'Announcement sent successfully.';
+        if (!response.ok) throw new Error(payload.message || 'Could not queue the announcement.');
+        status.textContent = `Approved and queued for ${formatReviewTime(payload.scheduledAt, currentReviewPeriod?.timeZone)}.`;
+        await loadReviewQueue();
       } catch (error) {
         status.classList.add('review-error');
-        status.textContent = error.message || 'Could not send the announcement.';
+        status.textContent = error.message || 'Could not queue the announcement.';
       } finally {
         sendButton.disabled = false;
       }
     });
   }
 
+  loadReviewQueue();
   if (!draft.value) generateReviewDraft(currentReviewType);
 }
 

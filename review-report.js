@@ -1,29 +1,116 @@
 'use strict';
 
-const DAY_SECONDS = 86400;
+const DEFAULT_TIME_ZONE = 'America/New_York';
+const WEEK_START = 6; // Saturday
+const WEEKLY_SEND_DAY = 1; // Monday
+const METRICS_SECTION = /(?:^|\n)\*\*By the numbers\*\*\n[\s\S]*?\n\n(?=\*\*Highlights\*\*\s*(?:\n|$))/;
 
-function startOfUtcDay(timestamp) {
-  const date = new Date(timestamp * 1000);
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) / 1000;
+function zonedParts(timestamp, timeZone) {
+  return Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric', month: 'numeric', day: 'numeric',
+    hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23',
+  }).formatToParts(new Date(timestamp * 1000))
+    .filter((part) => part.type !== 'literal')
+    .map((part) => [part.type, Number(part.value)]));
 }
 
-function resolveReviewPeriod(type, now = Math.floor(Date.now() / 1000)) {
+function localTimeToTimestamp(year, month, day, hour, minute, timeZone) {
+  const localAsUtc = Date.UTC(year, month - 1, day, hour, minute, 0) / 1000;
+  let timestamp = localAsUtc;
+  for (let pass = 0; pass < 2; pass += 1) {
+    const parts = zonedParts(timestamp, timeZone);
+    const representedAsUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second) / 1000;
+    timestamp += localAsUtc - representedAsUtc;
+  }
+  return timestamp;
+}
+
+function shiftCalendarDate(year, month, day, days) {
+  const shifted = new Date(Date.UTC(year, month - 1, day + days));
+  return { year: shifted.getUTCFullYear(), month: shifted.getUTCMonth() + 1, day: shifted.getUTCDate() };
+}
+
+function calendarWeekday({ year, month, day }) {
+  return new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+}
+
+function resolveReviewPeriod(type, now = Math.floor(Date.now() / 1000), options = {}) {
   if (!['weekly', 'monthly'].includes(type)) {
     throw new Error('Review type must be weekly or monthly.');
   }
 
-  const today = startOfUtcDay(now);
-  const date = new Date(today * 1000);
-  const since = type === 'weekly'
-    ? today - (((date.getUTCDay() + 6) % 7) * DAY_SECONDS)
-    : Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1) / 1000;
+  const timeZone = options.timeZone || DEFAULT_TIME_ZONE;
+  const sendHour = Number.isInteger(options.hour) ? options.hour : 12;
+  const sendMinute = Number.isInteger(options.minute) ? options.minute : 0;
+  const current = zonedParts(now, timeZone);
+  let startDate;
+  let endDate;
 
-  return { type, since, until: now + 1 };
+  if (type === 'weekly') {
+    const sendDate = zonedParts(resolveNextReviewSend(type, now, options), timeZone);
+    const daysFromCutoffToSend = (WEEKLY_SEND_DAY - WEEK_START + 7) % 7;
+    endDate = shiftCalendarDate(sendDate.year, sendDate.month, sendDate.day, -daysFromCutoffToSend);
+    startDate = shiftCalendarDate(endDate.year, endDate.month, endDate.day, -7);
+  } else {
+    const firstDayHasSent = current.day === 1
+      && (current.hour > sendHour || (current.hour === sendHour && current.minute >= sendMinute));
+    startDate = { year: current.year, month: current.month, day: 1 };
+    if (current.day === 1 && !firstDayHasSent) {
+      startDate = shiftCalendarDate(current.year, current.month, 1, -1);
+      startDate.day = 1;
+    }
+    endDate = shiftCalendarDate(startDate.year, startDate.month + 1, 1, 0);
+  }
+
+  return {
+    type,
+    since: localTimeToTimestamp(startDate.year, startDate.month, startDate.day, 0, 0, timeZone),
+    until: localTimeToTimestamp(endDate.year, endDate.month, endDate.day, 0, 0, timeZone),
+    timeZone,
+  };
 }
 
-function formatDate(timestamp, options = {}) {
+function resolveNextReviewSend(type, now = Math.floor(Date.now() / 1000), options = {}) {
+  if (!['weekly', 'monthly'].includes(type)) throw new Error('Review type must be weekly or monthly.');
+  const timeZone = options.timeZone || DEFAULT_TIME_ZONE;
+  const hour = Number.isInteger(options.hour) ? options.hour : 12;
+  const minute = Number.isInteger(options.minute) ? options.minute : 0;
+  const current = zonedParts(now, timeZone);
+  let target;
+  let scheduledAt;
+
+  if (type === 'weekly') {
+    const dayOfWeek = calendarWeekday(current);
+    target = shiftCalendarDate(current.year, current.month, current.day, (WEEKLY_SEND_DAY - dayOfWeek + 7) % 7);
+    scheduledAt = localTimeToTimestamp(target.year, target.month, target.day, hour, minute, timeZone);
+    if (scheduledAt <= now) {
+      target = shiftCalendarDate(target.year, target.month, target.day, 7);
+      scheduledAt = localTimeToTimestamp(target.year, target.month, target.day, hour, minute, timeZone);
+    }
+    return scheduledAt;
+  }
+
+  target = { year: current.year, month: current.month, day: 1 };
+  scheduledAt = localTimeToTimestamp(target.year, target.month, 1, hour, minute, timeZone);
+  if (scheduledAt <= now) {
+    target = shiftCalendarDate(current.year, current.month + 1, 1, 0);
+    scheduledAt = localTimeToTimestamp(target.year, target.month, 1, hour, minute, timeZone);
+  }
+  return scheduledAt;
+}
+
+function normalizeQueuedWeeklySend(scheduledAt, periodUntil, options = {}) {
+  const timeZone = options.timeZone || DEFAULT_TIME_ZONE;
+  if (scheduledAt >= periodUntil && calendarWeekday(zonedParts(scheduledAt, timeZone)) === WEEKLY_SEND_DAY) {
+    return scheduledAt;
+  }
+  return resolveNextReviewSend('weekly', Math.max(scheduledAt, periodUntil) - 1, options);
+}
+
+function formatDate(timestamp, timeZone, options = {}) {
   return new Intl.DateTimeFormat('en-US', {
-    timeZone: 'UTC',
+    timeZone,
     month: 'short',
     day: 'numeric',
     year: 'numeric',
@@ -35,22 +122,13 @@ function formatNumber(value) {
   return new Intl.NumberFormat('en-US').format(Number(value) || 0);
 }
 
-function buildReviewTemplate(type, period, data) {
-  const title = type === 'weekly' ? 'Weekly Review' : 'Monthly Review';
-  const periodEnd = Math.max(period.since, period.until - 1);
-  const dateLabel = type === 'monthly'
-    ? formatDate(period.since, { month: 'long', day: undefined })
-    : `${formatDate(period.since)} – ${formatDate(periodEnd)}`;
+function buildReviewMetrics(data) {
   const topMembers = (data.topMembers || []).slice(0, 3);
   const memberLines = topMembers.length
     ? topMembers.map((member, index) => `${index + 1}. ${member.displayName || member.username || member.userID} — ${formatNumber(member.actions)} actions`).join('\n')
     : 'No member activity recorded yet.';
 
-  return `# ⚡ ${title} — ${dateLabel}
-
-Here’s what happened across the Volt community this ${type === 'weekly' ? 'week' : 'month'}.
-
-**By the numbers**
+  return `**By the numbers**
 • ${formatNumber(data.activeMembers)} active members
 • ${formatNumber(data.earned)} Volts earned
 • ${formatNumber(data.spent)} Volts spent
@@ -61,7 +139,30 @@ Here’s what happened across the Volt community this ${type === 'weekly' ? 'wee
 • ${formatNumber(data.raffleTickets)} raffle tickets
 
 **Most active members**
-${memberLines}
+${memberLines}`;
+}
+
+function refreshReviewMetrics(content, data) {
+  if (!METRICS_SECTION.test(content)) return null;
+  return content.replace(METRICS_SECTION, (section) => {
+    const leadingNewline = section.startsWith('\n') ? '\n' : '';
+    return `${leadingNewline}${buildReviewMetrics(data)}\n\n`;
+  });
+}
+
+function buildReviewTemplate(type, period, data) {
+  const title = type === 'weekly' ? 'Weekly Review' : 'Monthly Review';
+  const timeZone = period.timeZone || DEFAULT_TIME_ZONE;
+  const periodEnd = Math.max(period.since, period.until - 1);
+  const dateLabel = type === 'monthly'
+    ? formatDate(period.since, timeZone, { month: 'long', day: undefined })
+    : `${formatDate(period.since, timeZone)} – ${formatDate(periodEnd, timeZone)}`;
+
+  return `# ⚡ ${title} — ${dateLabel}
+
+Here’s what happened across the Volt community this ${type === 'weekly' ? 'week' : 'month'}.
+
+${buildReviewMetrics(data)}
 
 **Highlights**
 • [Add the biggest wins, launches, or community moments]
@@ -75,4 +176,7 @@ ${memberLines}
 React below to join the conversation!`;
 }
 
-module.exports = { resolveReviewPeriod, buildReviewTemplate };
+module.exports = {
+  DEFAULT_TIME_ZONE, resolveReviewPeriod, resolveNextReviewSend, normalizeQueuedWeeklySend,
+  buildReviewTemplate, refreshReviewMetrics,
+};

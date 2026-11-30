@@ -3176,6 +3176,19 @@ header h1 {
 .review-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 10px; }
 .review-status { min-height: 1.4em; margin: 12px 0 0; color: #2dd4bf; }
 .review-status.review-error { color: #fca5a5; }
+.review-queue { margin-top: 14px; text-align: left; }
+.review-queue-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 7px;
+  padding: 9px 11px;
+  border: 1px solid rgba(148, 163, 184, .2);
+  border-radius: 8px;
+  background: rgba(15, 23, 42, .55);
+  color: #cbd5e1;
+}
+.review-queue-item span:first-child { color: #f8fafc; font-weight: 700; }
 
 .analytics-heading {
   display: flex;

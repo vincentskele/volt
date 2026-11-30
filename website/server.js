@@ -17,7 +17,14 @@ const {
 } = require('../commands/giveaway/title-giveaway');
 const { initializeAnalytics } = require('../analytics');
 const { resolveAnalyticsRange } = require('../analytics-range');
-const { resolveReviewPeriod, buildReviewTemplate } = require('../review-report');
+const {
+  DEFAULT_TIME_ZONE,
+  resolveReviewPeriod,
+  resolveNextReviewSend,
+  normalizeQueuedWeeklySend,
+  buildReviewTemplate,
+  refreshReviewMetrics,
+} = require('../review-report');
 const roboCheckAccountStore = require(path.resolve(__dirname, '..', '..', 'robo-check', 'src', 'accountStore.js'));
 
 const SUBMISSION_EMBED_COLORS = {
@@ -31,6 +38,14 @@ const QUEST_SUBMISSION_CHANNEL_ID = process.env.QUEST_SUBMISSION_CHANNEL_ID || p
 const WEB_ADMIN_EDITS_CHANNEL_ID = process.env.WEB_ADMIN_EDITS_CHANNEL_ID || process.env.SUBMISSION_CHANNEL_ID;
 const ITEM_REDEMPTION_CHANNEL_ID = process.env.ITEM_REDEMPTION_CHANNEL_ID || process.env.SUBMISSION_CHANNEL_ID;
 const ANNOUNCEMENT_CHANNEL_ID = process.env.ANNOUNCEMENT_CHANNEL_ID || process.env.REACTION_REWARD_CHANNEL;
+const REVIEW_TIME_ZONE = process.env.REVIEW_TIME_ZONE || DEFAULT_TIME_ZONE;
+const REVIEW_SEND_HOUR = Number.isInteger(Number(process.env.REVIEW_SEND_HOUR))
+  ? Math.min(23, Math.max(0, Number(process.env.REVIEW_SEND_HOUR)))
+  : 12;
+const REVIEW_SEND_MINUTE = Number.isInteger(Number(process.env.REVIEW_SEND_MINUTE))
+  ? Math.min(59, Math.max(0, Number(process.env.REVIEW_SEND_MINUTE)))
+  : 0;
+const REVIEW_SCHEDULE = { timeZone: REVIEW_TIME_ZONE, hour: REVIEW_SEND_HOUR, minute: REVIEW_SEND_MINUTE };
 const X_SUBMISSION_ACTIONS = new Set(['posted', 'comment', 'retweet', 'like']);
 
 function normalizeXSubmissionActions(value) {
@@ -163,6 +178,35 @@ const db = new sqlite3.Database(dbPath, (err) => {
   }
 });
 initializeAnalytics(db);
+
+const reviewAnnouncementSchemaReady = new Promise((resolve, reject) => {
+  db.run(
+    `CREATE TABLE IF NOT EXISTS review_announcements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      type TEXT NOT NULL CHECK(type IN ('weekly', 'monthly')),
+      period_since INTEGER NOT NULL,
+      period_until INTEGER NOT NULL,
+      content TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued', 'sending', 'sent', 'failed')),
+      scheduled_at INTEGER NOT NULL,
+      approved_by TEXT NOT NULL,
+      approved_at INTEGER NOT NULL,
+      sent_at INTEGER,
+      message_id TEXT,
+      last_error TEXT,
+      created_at INTEGER DEFAULT (strftime('%s', 'now'))
+    )`,
+    (err) => {
+      if (err) {
+        console.error('❌ Error creating review announcement queue:', err);
+        reject(err);
+      } else {
+        console.log('✅ Review announcement queue is ready.');
+        resolve();
+      }
+    }
+  );
+});
 
 // ✅ Admin/Quest submissions table (for pending review)
 db.run(
@@ -1138,10 +1182,19 @@ async function getReviewData(period) {
 
 app.get('/api/admin/reviews/draft', authenticateToken, requireAdmin, async (req, res) => {
   try {
-    const period = resolveReviewPeriod(String(req.query.type || 'weekly'));
+    const now = Math.floor(Date.now() / 1000);
+    const period = resolveReviewPeriod(String(req.query.type || 'weekly'), now, REVIEW_SCHEDULE);
     const data = await getReviewData(period);
     const content = buildReviewTemplate(period.type, period, data);
-    return res.json({ type: period.type, period, data, content, channelConfigured: Boolean(ANNOUNCEMENT_CHANNEL_ID) });
+    const scheduledAt = resolveNextReviewSend(period.type, now, REVIEW_SCHEDULE);
+    return res.json({
+      type: period.type,
+      period,
+      data,
+      content,
+      scheduledAt,
+      channelConfigured: Boolean(ANNOUNCEMENT_CHANNEL_ID),
+    });
   } catch (error) {
     const status = error.message.includes('must be weekly') ? 400 : 500;
     console.error('Error generating review draft:', error);
@@ -1149,7 +1202,23 @@ app.get('/api/admin/reviews/draft', authenticateToken, requireAdmin, async (req,
   }
 });
 
-app.post('/api/admin/reviews/send', authenticateToken, requireAdmin, async (req, res) => {
+app.get('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    await reviewAnnouncementSchemaReady;
+    const rows = await dbAll(
+      `SELECT id, type, period_since AS periodSince, period_until AS periodUntil,
+              status, scheduled_at AS scheduledAt, sent_at AS sentAt, message_id AS messageId, last_error AS lastError
+       FROM review_announcements
+       ORDER BY created_at DESC LIMIT 12`
+    );
+    return res.json({ announcements: rows, timeZone: REVIEW_TIME_ZONE });
+  } catch (error) {
+    console.error('Failed to load review announcement queue:', error);
+    return res.status(500).json({ message: 'Could not load the announcement queue.' });
+  }
+});
+
+app.post('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req, res) => {
   const content = String(req.body?.content || '').trim();
   const type = String(req.body?.type || 'weekly');
   if (!['weekly', 'monthly'].includes(type)) return res.status(400).json({ message: 'Invalid review type.' });
@@ -1160,15 +1229,46 @@ app.post('/api/admin/reviews/send', authenticateToken, requireAdmin, async (req,
   }
 
   try {
-    const message = await sendVoltBotMessage(ANNOUNCEMENT_CHANNEL_ID, { content });
-    await logAdminChange(req.user.userId, `${type === 'weekly' ? 'Weekly' : 'Monthly'} review announced`, [
-      `Discord message: ${message.id}`,
-      `Channel: ${ANNOUNCEMENT_CHANNEL_ID}`,
+    await reviewAnnouncementSchemaReady;
+    const now = Math.floor(Date.now() / 1000);
+    const currentPeriod = resolveReviewPeriod(type, now, REVIEW_SCHEDULE);
+    const requestedSince = Number(req.body?.periodSince);
+    const requestedUntil = Number(req.body?.periodUntil);
+    const period = Number.isInteger(requestedSince) && Number.isInteger(requestedUntil)
+      && requestedSince > 0 && requestedUntil > requestedSince
+      ? { since: requestedSince, until: requestedUntil }
+      : currentPeriod;
+    const scheduledAt = resolveNextReviewSend(type, now, REVIEW_SCHEDULE);
+    if (type === 'weekly') {
+      if (requestedSince !== currentPeriod.since || requestedUntil !== currentPeriod.until
+          || req.body?.scheduledAt !== scheduledAt) {
+        return res.status(409).json({ message: 'The weekly send slot changed. Generate a fresh draft before approving.' });
+      }
+      if (!refreshReviewMetrics(content, {})) {
+        return res.status(400).json({ message: 'Keep the generated statistics and Highlights heading so the final counts can be filled in on Monday.' });
+      }
+    }
+    const result = await dbRunWithChanges(
+      `INSERT INTO review_announcements
+       (type, period_since, period_until, content, scheduled_at, approved_by, approved_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?
+       WHERE NOT EXISTS (
+         SELECT 1 FROM review_announcements
+         WHERE type = ? AND period_since = ? AND status IN ('queued', 'sending', 'sent')
+       )`,
+      [type, period.since, period.until, content, scheduledAt, req.user.userId, now, type, period.since]
+    );
+    if (!result.changes) {
+      return res.status(409).json({ message: `This ${type} period already has a queued or sent announcement.` });
+    }
+    await logAdminChange(req.user.userId, `${type === 'weekly' ? 'Weekly' : 'Monthly'} review queued`, [
+      `Queue entry: ${result.lastID}`,
+      `Scheduled: ${new Date(scheduledAt * 1000).toISOString()}`,
     ]);
-    return res.json({ message: 'Announcement sent.', messageId: message.id });
+    return res.status(201).json({ message: 'Announcement approved and queued.', id: result.lastID, scheduledAt });
   } catch (error) {
-    console.error('Failed to send review announcement:', error);
-    return res.status(502).json({ message: 'Discord could not send the announcement.' });
+    console.error('Failed to queue review announcement:', error);
+    return res.status(500).json({ message: 'Could not queue the announcement.' });
   }
 });
 
@@ -3145,6 +3245,90 @@ async function logAdminChange(adminId, title, lines = []) {
   }
 }
 
+let reviewQueueWorkerRunning = false;
+async function processReviewAnnouncementQueue() {
+  if (reviewQueueWorkerRunning || !ANNOUNCEMENT_CHANNEL_ID) return;
+  reviewQueueWorkerRunning = true;
+  try {
+    await reviewAnnouncementSchemaReady;
+    const now = Math.floor(Date.now() / 1000);
+    const due = await dbAll(
+      `SELECT * FROM review_announcements
+       WHERE status = 'queued' AND scheduled_at <= ?
+       ORDER BY scheduled_at, id LIMIT 10`,
+      [now]
+    );
+
+    for (const announcement of due) {
+      const claim = await dbRunWithChanges(
+        `UPDATE review_announcements SET status = 'sending', last_error = NULL
+         WHERE id = ? AND status = 'queued' AND scheduled_at <= ?`,
+        [announcement.id, now]
+      );
+      if (!claim.changes) continue;
+
+      try {
+        let content = announcement.content;
+        if (announcement.type === 'weekly') {
+          const data = await getReviewData({ since: announcement.period_since, until: announcement.period_until });
+          content = refreshReviewMetrics(content, data);
+          if (!content || content.length > 2000) {
+            throw new Error('Weekly announcement is missing its statistics section or exceeds 2,000 characters after refreshing counts.');
+          }
+        }
+        const message = await sendVoltBotMessage(ANNOUNCEMENT_CHANNEL_ID, { content });
+        const sentAt = Math.floor(Date.now() / 1000);
+        await dbRun(
+          `UPDATE review_announcements
+           SET status = 'sent', sent_at = ?, message_id = ?, content = ? WHERE id = ?`,
+          [sentAt, message.id, content, announcement.id]
+        );
+        await logAdminChange(
+          announcement.approved_by,
+          `${announcement.type === 'weekly' ? 'Weekly' : 'Monthly'} review announced`,
+          [`Queue entry: ${announcement.id}`, `Discord message: ${message.id}`, `Channel: ${ANNOUNCEMENT_CHANNEL_ID}`]
+        );
+      } catch (error) {
+        console.error(`Failed to send queued review announcement #${announcement.id}:`, error);
+        await dbRun(
+          `UPDATE review_announcements SET status = 'failed', last_error = ? WHERE id = ?`,
+          [String(error.message || error).slice(0, 1000), announcement.id]
+        );
+      }
+    }
+  } catch (error) {
+    console.error('Review announcement queue worker failed:', error);
+  } finally {
+    reviewQueueWorkerRunning = false;
+  }
+}
+
+async function startReviewAnnouncementWorker() {
+  try {
+    await reviewAnnouncementSchemaReady;
+    // A process may have stopped after claiming an item but before sending it.
+    await dbRun(`UPDATE review_announcements SET status = 'queued' WHERE status = 'sending'`);
+    const weekly = await dbAll(
+      `SELECT id, scheduled_at, period_until FROM review_announcements WHERE type = 'weekly' AND status = 'queued'`
+    );
+    for (const item of weekly) {
+      const scheduledAt = normalizeQueuedWeeklySend(item.scheduled_at, item.period_until, REVIEW_SCHEDULE);
+      if (scheduledAt !== item.scheduled_at) {
+        await dbRun(
+          `UPDATE review_announcements SET scheduled_at = ? WHERE id = ? AND status = 'queued' AND scheduled_at = ?`,
+          [scheduledAt, item.id, item.scheduled_at]
+        );
+      }
+    }
+    await processReviewAnnouncementQueue();
+  } catch (error) {
+    console.error('Could not start review announcement queue worker:', error);
+    return;
+  }
+  const timer = setInterval(processReviewAnnouncementQueue, 30 * 1000);
+  timer.unref();
+}
+
 /**
  * POST /api/login
  * Handles user login, verifies credentials, and returns a JWT.
@@ -4561,6 +4745,7 @@ app.post('/api/oil/market-sell', authenticateToken, async (req, res) => {
 
 
 // Start the server
+startReviewAnnouncementWorker();
 app.listen(PORT, () => {
   console.log(`Server running at http://localhost:${PORT}`);
 });

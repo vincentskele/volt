@@ -424,7 +424,7 @@
     <div class="review-heading">
       <div>
         <h3>📣 Weekly &amp; Monthly Reviews</h3>
-        <p class="analytics-muted">Generate a live data snapshot, finish the story by hand, then send it to announcements.</p>
+        <p class="analytics-muted">Weekly reviews close at 12:00 a.m. Saturday and go out Monday after approval. Monthly reviews cover a named calendar month.</p>
       </div>
       <div class="review-type-controls" role="group" aria-label="Review type">
         <button id="generateWeeklyReview" type="button" class="btn">Weekly</button>
@@ -436,10 +436,11 @@
       <textarea id="reviewDraft" maxlength="2000" spellcheck="true"></textarea>
       <div class="review-footer">
         <span id="reviewCharacterCount" class="analytics-muted">0 / 2,000</span>
-        <button id="sendReviewAnnouncement" type="button" class="confirm-button">Send Announcement</button>
+        <button id="sendReviewAnnouncement" type="button" class="confirm-button">Approve &amp; Queue</button>
       </div>
     </div>
     <p id="reviewStatus" class="review-status" aria-live="polite">Choose Weekly or Monthly to generate a draft.</p>
+    <div id="reviewQueue" class="review-queue" aria-live="polite"></div>
   </div>
   <button class="back-button"><span class="btn-icon-content"><i class="fa-solid fa-house" aria-hidden="true"></i><span>Home</span></span></button>
 </div>
