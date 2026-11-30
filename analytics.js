@@ -67,4 +67,32 @@ function recordAnalyticsEvent(db, event = {}) {
   });
 }
 
-module.exports = { initializeAnalytics, recordAnalyticsEvent };
+// Keep the completed totals and raffle settings together in one append-only event.
+function recordRaffleCompletion(db, raffle, { tickets, participants, winners }) {
+  return new Promise((resolve) => {
+    db.run(
+      `INSERT OR IGNORE INTO analytics_events
+         (unique_key, event_type, source, item_name, quantity, metadata_json)
+       SELECT ?, 'raffle_completed', 'raffle', ?, ?,
+         json_object(
+           'raffleId', ?, 'raffleName', ?, 'prize', ?, 'ticketCost', ?,
+           'capacity', ?, 'endTime', ?, 'tickets', ?, 'participants', ?, 'winners', ?,
+           'ticketsSold', COALESCE(SUM(purchased_count), 0),
+           'uniqueBuyers', COUNT(CASE WHEN purchased_count > 0 THEN 1 END),
+           'bonusTickets', COALESCE(SUM(bonus_10_given + 2 * bonus_25_given + 3 * bonus_50_given), 0)
+         )
+       FROM raffle_ticket_purchases WHERE raffle_id = ?`,
+      [
+        `raffle-completed:${raffle.id}`, `${raffle.name} Raffle Ticket`, tickets,
+        raffle.id, raffle.name, raffle.prize, raffle.cost, raffle.quantity, raffle.end_time,
+        tickets, participants, winners, raffle.id,
+      ],
+      (error) => {
+        if (error) console.error('[analytics] Failed to save raffle completion:', error.message);
+        resolve(!error);
+      }
+    );
+  });
+}
+
+module.exports = { initializeAnalytics, recordAnalyticsEvent, recordRaffleCompletion };

@@ -3,7 +3,7 @@
 // Require & Connect to SQLite
 // =========================================================================
 const SQLite = require('sqlite3').verbose();
-const { initializeAnalytics, recordAnalyticsEvent } = require('./analytics');
+const { initializeAnalytics, recordAnalyticsEvent, recordRaffleCompletion } = require('./analytics');
 const db = new SQLite.Database('./points.db', (err) => {
   if (err) {
     console.error('Database connection error:', err);
@@ -2931,6 +2931,21 @@ async function createRaffle(channelId, name, prize, cost, quantity, winners, end
             return reject(new Error('🚫 Failed to add or update raffle ticket in the shop.'));
           }
           console.log(`✅ Upserted raffle ticket '${ticketName}' successfully.`);
+          void recordAnalyticsEvent(db, {
+            uniqueKey: `raffle-created:${raffleId}`,
+            eventType: 'raffle_created',
+            source: 'raffle',
+            itemName: ticketName,
+            metadata: {
+              raffleId,
+              name,
+              prize,
+              ticketCost: cost,
+              ticketCapacity: quantity,
+              winners,
+              endTime,
+            },
+          });
           resolve(raffleId);
         });
       }
@@ -3067,13 +3082,33 @@ async function recordRaffleTicketPurchase(userID, itemName, quantity = 1) {
                     }
                     await recordAnalyticsEvent(db, {
                       uniqueKey: `raffle-purchase:${raffle.id}:${userID}:${previousCount}:${newCount}`,
-                      eventType: 'raffle_entry',
+                      eventType: 'raffle_ticket_purchase',
                       userId: userID,
+                      amount: safeQty * Number(raffle.cost || 0),
                       quantity: safeQty,
                       source: 'raffle',
                       itemName,
-                      metadata: { raffleId: raffle.id, previousCount, newCount },
+                      metadata: {
+                        raffleId: raffle.id,
+                        raffleName: raffle.name,
+                        ticketCost: Number(raffle.cost || 0),
+                        previousCount,
+                        newCount,
+                        bonusTickets,
+                        milestones,
+                      },
                     });
+                    if (bonusTickets > 0) {
+                      await recordAnalyticsEvent(db, {
+                        uniqueKey: `raffle-bonus:${raffle.id}:${userID}:${newCount}`,
+                        eventType: 'raffle_bonus_awarded',
+                        userId: userID,
+                        quantity: bonusTickets,
+                        source: 'raffle',
+                        itemName,
+                        metadata: { raffleId: raffle.id, raffleName: raffle.name, milestones },
+                      });
+                    }
                     resolve({ raffle, bonusTickets, milestones, previousCount, newCount });
                   });
                 }
@@ -3859,6 +3894,7 @@ module.exports = {
   // Raw SQLite instance (if needed)
   db,
   trackAnalyticsEvent: (event) => recordAnalyticsEvent(db, event),
+  saveRaffleCompletion: (raffle, results) => recordRaffleCompletion(db, raffle, results),
 
   // Admin / Economy
   addAdmin,

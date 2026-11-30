@@ -33,6 +33,7 @@
     adminRedemptionsPanel: 'item-redemptions',
     adminCallAttendancePanel: 'call-attendance',
     adminAnalyticsPanel: 'analytics',
+    adminReviewsPanel: 'reviews',
   };
   const HASH_TO_SECTION = Object.fromEntries(
     Object.entries(SECTION_HASHES).map(([sectionId, hashName]) => [hashName, sectionId])
@@ -46,6 +47,7 @@
   let cachedAdminStatus = null;
   let adminStatusPromise = null;
   let analyticsSourceChart = null;
+  let currentReviewType = 'weekly';
 
   function getAuthToken() {
     return localStorage.getItem('token') || '';
@@ -237,6 +239,7 @@
     if (targetId === 'adminUnclaimedItemsPanel') loadAdminUnclaimedItems();
     if (targetId === 'adminCallAttendancePanel') loadAdminCallAttendance();
     if (targetId === 'adminAnalyticsPanel') loadAdminAnalytics();
+    if (targetId === 'adminReviewsPanel') initializeAdminReviews();
   }
 
   async function openAdminSection(targetPanelId = DEFAULT_ADMIN_PANEL, options = {}) {
@@ -1579,6 +1582,89 @@ function formatAnalyticsNumber(value) {
   return new Intl.NumberFormat().format(Number(value || 0));
 }
 
+function updateReviewCharacterCount() {
+  const draft = document.getElementById('reviewDraft');
+  const count = document.getElementById('reviewCharacterCount');
+  if (draft && count) count.textContent = `${draft.value.length.toLocaleString()} / 2,000`;
+}
+
+async function generateReviewDraft(type) {
+  const editor = document.getElementById('reviewEditor');
+  const draft = document.getElementById('reviewDraft');
+  const status = document.getElementById('reviewStatus');
+  if (!editor || !draft || !status) return;
+
+  status.classList.remove('review-error');
+  status.textContent = `Generating ${type} review from current data…`;
+  try {
+    const response = await fetch(`/api/admin/reviews/draft?type=${encodeURIComponent(type)}`, {
+      headers: getAuthHeaders(),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.message || 'Could not generate the review.');
+    currentReviewType = payload.type;
+    draft.value = payload.content;
+    editor.hidden = false;
+    updateReviewCharacterCount();
+    status.textContent = payload.channelConfigured
+      ? 'Draft refreshed with current data. Edit the bracketed sections before sending.'
+      : 'Draft generated, but the announcement channel is not configured yet.';
+    draft.focus();
+  } catch (error) {
+    status.classList.add('review-error');
+    status.textContent = error.message || 'Could not generate the review.';
+  }
+}
+
+function initializeAdminReviews() {
+  const panel = document.getElementById('adminReviewsPanel');
+  const draft = document.getElementById('reviewDraft');
+  const sendButton = document.getElementById('sendReviewAnnouncement');
+  const status = document.getElementById('reviewStatus');
+  if (!panel || !draft || !sendButton || !status) return;
+
+  if (!panel.dataset.bound) {
+    panel.dataset.bound = 'true';
+    document.getElementById('generateWeeklyReview')?.addEventListener('click', () => generateReviewDraft('weekly'));
+    document.getElementById('generateMonthlyReview')?.addEventListener('click', () => generateReviewDraft('monthly'));
+    draft.addEventListener('input', updateReviewCharacterCount);
+    sendButton.addEventListener('click', async () => {
+      const content = draft.value.trim();
+      if (!content) {
+        status.classList.add('review-error');
+        status.textContent = 'The announcement cannot be empty.';
+        return;
+      }
+      const hasPlaceholders = /\[(?:Add|Recognize)\b/i.test(content);
+      const confirmation = hasPlaceholders
+        ? 'This draft still contains bracketed placeholders. Send it to Discord anyway?'
+        : 'Send this announcement to Discord now?';
+      if (!window.confirm(confirmation)) return;
+
+      sendButton.disabled = true;
+      status.classList.remove('review-error');
+      status.textContent = 'Sending announcement…';
+      try {
+        const response = await fetch('/api/admin/reviews/send', {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ type: currentReviewType, content }),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || 'Could not send the announcement.');
+        status.textContent = 'Announcement sent successfully.';
+      } catch (error) {
+        status.classList.add('review-error');
+        status.textContent = error.message || 'Could not send the announcement.';
+      } finally {
+        sendButton.disabled = false;
+      }
+    });
+  }
+
+  if (!draft.value) generateReviewDraft(currentReviewType);
+}
+
 function analyticsLabel(value) {
   return String(value || 'other').replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
@@ -1782,6 +1868,41 @@ async function loadAdminAnalytics() {
           return `<div class="analytics-event"><strong>${escapeHtml(analyticsLabel(entry.label))}${amount}</strong><small>${escapeHtml(entry.displayName || entry.userID || 'System')} · ${escapeHtml(date)}</small></div>`;
         }).join('')
       : '<p class="analytics-muted">No recent activity in this range.</p>';
+
+    const raffles = data.raffles || [];
+    const currentRaffles = raffles.filter((raffle) => raffle.status !== 'completed');
+    const completedRaffles = raffles.filter((raffle) => raffle.status === 'completed');
+    const renderRaffle = (raffle) => {
+      const status = raffle.status === 'live' ? 'Live' : raffle.status === 'ending' ? 'Ending' : 'Completed';
+      const sellThrough = `${Number(raffle.sellThrough || 0).toFixed(1)}%`;
+      const date = new Date(raffle.completedAt ?? raffle.endTime).toLocaleDateString();
+      const dateLabel = raffle.completedAt != null ? 'Completed' : 'Scheduled end';
+      return `<article class="analytics-raffle">
+        <div class="analytics-raffle-heading">
+          <strong>${escapeHtml(raffle.name)}</strong>
+          <span class="analytics-raffle-status analytics-raffle-status-${escapeHtml(raffle.status)}">${escapeHtml(status)}</span>
+        </div>
+        <p class="analytics-muted analytics-raffle-meta">${escapeHtml(dateLabel)} ${escapeHtml(date)} · Prize: ${escapeHtml(raffle.prize)}</p>
+        <div class="analytics-raffle-grid">
+          <div><span>Tickets sold</span><strong>${formatAnalyticsNumber(raffle.ticketsSold)}</strong></div>
+          <div><span>Unique buyers</span><strong>${formatAnalyticsNumber(raffle.uniqueBuyers)}</strong></div>
+          <div><span>Estimated Volt revenue</span><strong>⚡${formatAnalyticsNumber(raffle.revenue)}</strong></div>
+          <div><span>Sell-through</span><strong>${escapeHtml(sellThrough)}</strong></div>
+          <div><span>Milestone bonus tickets</span><strong>${formatAnalyticsNumber(raffle.bonusTickets)}</strong></div>
+          ${raffle.drawEntries == null ? '' : `
+            <div><span>Draw entries</span><strong>${formatAnalyticsNumber(raffle.drawEntries)}</strong></div>
+            <div><span>Draw participants</span><strong>${formatAnalyticsNumber(raffle.drawParticipants)}</strong></div>
+            <div><span>Winning tickets</span><strong>${formatAnalyticsNumber(raffle.winnersDrawn)}</strong></div>
+          `}
+        </div>
+      </article>`;
+    };
+    document.getElementById('analyticsRaffles').innerHTML = currentRaffles.map(renderRaffle).join('')
+      || '<p class="analytics-muted">No raffles currently running.</p>';
+    document.getElementById('analyticsRaffleHistoryLabel').textContent =
+      `Completed raffles (${formatAnalyticsNumber(completedRaffles.length)})`;
+    document.getElementById('analyticsRaffleHistory').innerHTML = completedRaffles.map(renderRaffle).join('')
+      || '<p class="analytics-muted">No completed raffles yet.</p>';
 
     analyticsSourceChart?.destroy();
     const sourceContext = document.getElementById('analyticsSourceChart');

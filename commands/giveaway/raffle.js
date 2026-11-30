@@ -210,6 +210,7 @@ async function concludeRaffle(raffleId) {
 
     if (entries.length === 0) {
       console.log(`🚫 No participants found for raffle "${raffle.name}"`);
+      await db.saveRaffleCompletion(raffle, { tickets: 0, participants: 0, winners: 0 });
       
       // Try to announce if we can
       try {
@@ -291,6 +292,19 @@ try {
 }
 
 
+    await db.saveRaffleCompletion(raffle, {
+      tickets: entries.length,
+      participants: ticketHolders.filter((holder) => holder.quantity > 0).length,
+      winners: winners.length,
+    });
+    await Promise.all(winners.map((winnerId, index) => db.trackAnalyticsEvent({
+      uniqueKey: `raffle-winner:${raffle.id}:${index}:${winnerId}`,
+      eventType: 'raffle_winner',
+      userId: winnerId,
+      source: 'raffle',
+      itemName: awardedPrizeLabel,
+      metadata: { raffleId: raffle.id, raffleName: raffle.name, prize: raffle.prize, winnerIndex: index },
+    })));
     // Announce winners if possible
     try {
       const channel = await client.channels.fetch(raffle.channel_id);

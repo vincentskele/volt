@@ -17,6 +17,7 @@ const {
 } = require('../commands/giveaway/title-giveaway');
 const { initializeAnalytics } = require('../analytics');
 const { resolveAnalyticsRange } = require('../analytics-range');
+const { resolveReviewPeriod, buildReviewTemplate } = require('../review-report');
 const roboCheckAccountStore = require(path.resolve(__dirname, '..', '..', 'robo-check', 'src', 'accountStore.js'));
 
 const SUBMISSION_EMBED_COLORS = {
@@ -29,6 +30,7 @@ const SUBMISSION_EMBED_COLORS = {
 const QUEST_SUBMISSION_CHANNEL_ID = process.env.QUEST_SUBMISSION_CHANNEL_ID || process.env.SUBMISSION_CHANNEL_ID;
 const WEB_ADMIN_EDITS_CHANNEL_ID = process.env.WEB_ADMIN_EDITS_CHANNEL_ID || process.env.SUBMISSION_CHANNEL_ID;
 const ITEM_REDEMPTION_CHANNEL_ID = process.env.ITEM_REDEMPTION_CHANNEL_ID || process.env.SUBMISSION_CHANNEL_ID;
+const ANNOUNCEMENT_CHANNEL_ID = process.env.ANNOUNCEMENT_CHANNEL_ID || process.env.REACTION_REWARD_CHANNEL;
 const X_SUBMISSION_ACTIONS = new Set(['posted', 'comment', 'retweet', 'like']);
 
 function normalizeXSubmissionActions(value) {
@@ -888,7 +890,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
   const { range, since, until } = period;
 
   try {
-    const [balances, native, journal, redemptions, redemptionItems, activity, rewardSources, trendRows, topMembers, recent, meta] = await Promise.all([
+    const [balances, native, journal, redemptions, redemptionItems, activity, rewardSources, trendRows, topMembers, recent, meta, rafflePerformance] = await Promise.all([
       dbGet(`SELECT COUNT(*) AS members, COALESCE(SUM(wallet + bank), 0) AS circulation FROM economy`),
       dbGet(
         `SELECT
@@ -913,7 +915,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
            COALESCE(SUM(CASE WHEN event_type = 'transferred' THEN amount ELSE 0 END), 0) AS transferred,
            COALESCE(SUM(CASE WHEN event_type = 'shop_purchase' OR source = 'shop_purchase' THEN quantity ELSE 0 END), 0) AS shopPurchases,
            COALESCE(SUM(CASE WHEN event_type = 'giveaway_entry' THEN 1 ELSE 0 END), 0) AS giveawayEntries,
-           COALESCE(SUM(CASE WHEN event_type = 'raffle_entry' THEN quantity ELSE 0 END), 0) AS raffleEntries,
+           COALESCE(SUM(CASE WHEN event_type IN ('raffle_entry', 'raffle_ticket_purchase') THEN quantity ELSE 0 END), 0) AS raffleEntries,
            COALESCE(SUM(CASE WHEN event_type = 'earned' AND source = 'assigned_quest' THEN 1 ELSE 0 END), 0) AS assignedQuests,
            COUNT(DISTINCT CASE WHEN user_id IS NOT NULL THEN user_id END) AS activeMembers
          FROM analytics_events WHERE created_at >= ? AND created_at < ?`,
@@ -981,6 +983,31 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
         Array(5).fill([since, until]).flat()
       ),
       dbGet(`SELECT value FROM analytics_meta WHERE key = 'collection_started_at'`),
+      dbAll(
+        `SELECT
+           r.id,
+           r.name,
+           r.prize,
+           r.cost,
+           r.quantity AS capacity,
+           r.winners,
+           r.end_time AS endTime,
+           COALESCE(r.is_completed, 0) AS isCompleted,
+           completion.created_at AS completedAt,
+           CASE WHEN json_valid(completion.metadata_json)
+             THEN completion.metadata_json END AS completionMetadata,
+           COALESCE(SUM(rtp.purchased_count), 0) AS ticketsSold,
+           COUNT(DISTINCT CASE WHEN rtp.purchased_count > 0 THEN rtp.user_id END) AS uniqueBuyers,
+           COALESCE(SUM(
+             rtp.bonus_10_given + (2 * rtp.bonus_25_given) + (3 * rtp.bonus_50_given)
+           ), 0) AS bonusTickets
+         FROM raffles r
+         LEFT JOIN raffle_ticket_purchases rtp ON rtp.raffle_id = r.id
+         LEFT JOIN analytics_events completion
+           ON completion.unique_key = 'raffle-completed:' || r.id
+         GROUP BY r.id
+         ORDER BY isCompleted, COALESCE(completion.created_at * 1000, r.end_time) DESC, r.id DESC`
+      ),
     ]);
 
     const nativeEarned = Number(native.questEarned) + Number(native.xQuestEarned) + Number(native.callEarned);
@@ -1006,6 +1033,32 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
         giveawayEntries: range === 'all' ? Math.max(Number(activity.historicalGiveawayEntries), Number(journal.giveawayEntries)) : Number(journal.giveawayEntries),
         raffleTickets: range === 'all' ? Math.max(Number(activity.historicalRafflePurchases), Number(journal.raffleEntries)) : Number(journal.raffleEntries),
       },
+      raffles: rafflePerformance.map((row) => {
+        const snapshot = JSON.parse(row.completionMetadata ?? 'null') || {};
+        const ticketsSold = Number(snapshot.ticketsSold ?? row.ticketsSold);
+        const capacity = Number(snapshot.capacity ?? row.capacity);
+        const bonusTickets = Number(snapshot.bonusTickets ?? row.bonusTickets);
+        const ticketCost = Number(snapshot.ticketCost ?? row.cost);
+        return {
+          id: Number(row.id),
+          name: snapshot.raffleName ?? row.name,
+          prize: snapshot.prize ?? row.prize,
+          ticketCost,
+          capacity,
+          endTime: Number(snapshot.endTime ?? row.endTime),
+          completedAt: row.completedAt == null ? null : Number(row.completedAt) * 1000,
+          status: Number(row.isCompleted) ? 'completed' : (Number(row.endTime) > Date.now() ? 'live' : 'ending'),
+          ticketsSold,
+          bonusTickets,
+          totalEntries: ticketsSold + bonusTickets,
+          drawEntries: snapshot.tickets ?? null,
+          drawParticipants: snapshot.participants ?? null,
+          winnersDrawn: snapshot.winners ?? null,
+          uniqueBuyers: Number(snapshot.uniqueBuyers ?? row.uniqueBuyers),
+          revenue: ticketsSold * ticketCost,
+          sellThrough: capacity > 0 ? Math.min(100, (ticketsSold / capacity) * 100) : 0,
+        };
+      }),
       rewardSources: rewardSources.map((row) => ({ source: row.source, amount: Number(row.amount) })),
       redemptionItems: redemptionItems.map((row) => ({ name: row.name, quantity: Number(row.quantity) })),
       trends: trendRows.map((row) => ({ day: row.day, earned: Number(row.earned), spent: Number(row.spent) })),
@@ -1015,6 +1068,107 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
   } catch (error) {
     console.error('Error loading admin analytics:', error);
     return res.status(500).json({ message: 'Failed to load analytics.' });
+  }
+});
+
+async function getReviewData(period) {
+  const { since, until } = period;
+  const rangeParams = [since, until];
+  const [native, journal, redemptions, topMembers] = await Promise.all([
+    dbGet(
+      `SELECT
+         (SELECT COALESCE(SUM(reward_amount), 0) FROM job_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?) AS questEarned,
+         (SELECT COALESCE(SUM(reward_amount), 0) FROM x_quest_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?) AS xQuestEarned,
+         (SELECT COALESCE(SUM(reward_amount), 0) FROM dao_call_attendance WHERE rewarded_at >= ? AND rewarded_at < ?) AS callEarned,
+         (SELECT COUNT(*) FROM job_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?) +
+         (SELECT COUNT(*) FROM x_quest_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?) AS quests,
+         (SELECT COUNT(*) FROM (
+            SELECT userID FROM job_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?
+            UNION SELECT userID FROM x_quest_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?
+            UNION SELECT userID FROM dao_call_attendance WHERE rewarded_at >= ? AND rewarded_at < ?
+            UNION SELECT user_id FROM analytics_events WHERE created_at >= ? AND created_at < ? AND user_id IS NOT NULL
+            UNION SELECT userID FROM item_redemptions WHERE created_at >= ? AND created_at < ?
+          )) AS activeMembers`,
+      Array(10).fill(rangeParams).flat()
+    ),
+    dbGet(
+      `SELECT
+         COALESCE(SUM(CASE WHEN event_type = 'earned' AND source NOT IN ('quest', 'x_quest', 'dao_call') THEN amount ELSE 0 END), 0) AS earned,
+         COALESCE(SUM(CASE WHEN event_type = 'spent' THEN amount ELSE 0 END), 0) AS spent,
+         COALESCE(SUM(CASE WHEN event_type = 'shop_purchase' OR source = 'shop_purchase' THEN quantity ELSE 0 END), 0) AS shopPurchases,
+         COALESCE(SUM(CASE WHEN event_type = 'giveaway_entry' THEN 1 ELSE 0 END), 0) AS giveawayEntries,
+         COALESCE(SUM(CASE WHEN event_type IN ('raffle_entry', 'raffle_ticket_purchase') THEN quantity ELSE 0 END), 0) AS raffleTickets,
+         COALESCE(SUM(CASE WHEN event_type = 'earned' AND source = 'assigned_quest' THEN 1 ELSE 0 END), 0) AS assignedQuests
+       FROM analytics_events WHERE created_at >= ? AND created_at < ?`,
+      rangeParams
+    ),
+    dbGet(`SELECT COUNT(*) AS count FROM item_redemptions WHERE created_at >= ? AND created_at < ?`, rangeParams),
+    dbAll(
+      `SELECT activity.userID, COALESCE(e.username, activity.userID) AS username,
+              SUM(activity.actions) AS actions
+       FROM (
+         SELECT userID, COUNT(*) AS actions FROM job_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ? GROUP BY userID
+         UNION ALL SELECT userID, COUNT(*) FROM x_quest_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ? GROUP BY userID
+         UNION ALL SELECT userID, COUNT(*) FROM dao_call_attendance WHERE rewarded_at >= ? AND rewarded_at < ? GROUP BY userID
+         UNION ALL SELECT user_id, COUNT(*) FROM analytics_events WHERE created_at >= ? AND created_at < ? AND user_id IS NOT NULL AND source NOT IN ('quest', 'x_quest', 'dao_call') GROUP BY user_id
+         UNION ALL SELECT userID, COUNT(*) FROM item_redemptions WHERE created_at >= ? AND created_at < ? GROUP BY userID
+       ) activity
+       LEFT JOIN economy e ON e.userID = activity.userID
+       GROUP BY activity.userID ORDER BY actions DESC LIMIT 3`,
+      Array(5).fill(rangeParams).flat()
+    ),
+  ]);
+
+  const named = await Promise.all(topMembers.map(async (member) => ({
+    ...member,
+    displayName: await resolveUsername(member.userID),
+  })));
+  return {
+    activeMembers: Number(native.activeMembers),
+    earned: Number(native.questEarned) + Number(native.xQuestEarned) + Number(native.callEarned) + Number(journal.earned),
+    spent: Number(journal.spent),
+    quests: Number(native.quests) + Number(journal.assignedQuests),
+    shopPurchases: Number(journal.shopPurchases),
+    redemptions: Number(redemptions.count),
+    giveawayEntries: Number(journal.giveawayEntries),
+    raffleTickets: Number(journal.raffleTickets),
+    topMembers: named,
+  };
+}
+
+app.get('/api/admin/reviews/draft', authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const period = resolveReviewPeriod(String(req.query.type || 'weekly'));
+    const data = await getReviewData(period);
+    const content = buildReviewTemplate(period.type, period, data);
+    return res.json({ type: period.type, period, data, content, channelConfigured: Boolean(ANNOUNCEMENT_CHANNEL_ID) });
+  } catch (error) {
+    const status = error.message.includes('must be weekly') ? 400 : 500;
+    console.error('Error generating review draft:', error);
+    return res.status(status).json({ message: status === 400 ? error.message : 'Failed to generate review draft.' });
+  }
+});
+
+app.post('/api/admin/reviews/send', authenticateToken, requireAdmin, async (req, res) => {
+  const content = String(req.body?.content || '').trim();
+  const type = String(req.body?.type || 'weekly');
+  if (!['weekly', 'monthly'].includes(type)) return res.status(400).json({ message: 'Invalid review type.' });
+  if (!content) return res.status(400).json({ message: 'Announcement cannot be empty.' });
+  if (content.length > 2000) return res.status(400).json({ message: 'Announcement must be 2,000 characters or fewer.' });
+  if (!ANNOUNCEMENT_CHANNEL_ID) {
+    return res.status(503).json({ message: 'Set ANNOUNCEMENT_CHANNEL_ID or REACTION_REWARD_CHANNEL before sending.' });
+  }
+
+  try {
+    const message = await sendVoltBotMessage(ANNOUNCEMENT_CHANNEL_ID, { content });
+    await logAdminChange(req.user.userId, `${type === 'weekly' ? 'Weekly' : 'Monthly'} review announced`, [
+      `Discord message: ${message.id}`,
+      `Channel: ${ANNOUNCEMENT_CHANNEL_ID}`,
+    ]);
+    return res.json({ message: 'Announcement sent.', messageId: message.id });
+  } catch (error) {
+    console.error('Failed to send review announcement:', error);
+    return res.status(502).json({ message: 'Discord could not send the announcement.' });
   }
 });
 

@@ -299,6 +299,7 @@
     <button class="btn admin-toggle" data-target="adminRedemptionsPanel"><span class="btn-icon-content"><i class="fa-solid fa-receipt" aria-hidden="true"></i><span>Item Redmption</span></span></button>
     <button class="btn admin-toggle" data-target="adminCallAttendancePanel"><span class="btn-icon-content"><i class="fa-solid fa-headset" aria-hidden="true"></i><span>Call Attendance</span></span></button>
     <button class="btn admin-toggle" data-target="adminAnalyticsPanel"><span class="btn-icon-content"><i class="fa-solid fa-chart-line" aria-hidden="true"></i><span>Analytics</span></span></button>
+    <button class="btn admin-toggle" data-target="adminReviewsPanel"><span class="btn-icon-content"><i class="fa-solid fa-bullhorn" aria-hidden="true"></i><span>Reviews</span></span></button>
   </div>
 
   <div id="adminSubmissionsPanel" class="admin-panel" style="display: none;">
@@ -408,8 +409,37 @@
         <section class="analytics-card"><h4>Member activity <small class="analytics-selected-period">selected period</small></h4><div id="analyticsActivity"></div></section>
         <section class="analytics-card"><h4>Most active members <small class="analytics-selected-period">selected period</small></h4><div id="analyticsMembers"></div></section>
         <section class="analytics-card"><h4>Recent activity</h4><div id="analyticsRecent"></div></section>
+        <section class="analytics-card analytics-card-wide">
+          <h4>Raffle performance <small class="analytics-selected-period">lifetime totals</small></h4>
+          <div id="analyticsRaffles"></div>
+          <details class="analytics-raffle-history">
+            <summary id="analyticsRaffleHistoryLabel">Completed raffles</summary>
+            <div id="analyticsRaffleHistory"></div>
+          </details>
+        </section>
       </div>
     </div>
+  </div>
+  <div id="adminReviewsPanel" class="admin-panel" style="display: none;">
+    <div class="review-heading">
+      <div>
+        <h3>📣 Weekly &amp; Monthly Reviews</h3>
+        <p class="analytics-muted">Generate a live data snapshot, finish the story by hand, then send it to announcements.</p>
+      </div>
+      <div class="review-type-controls" role="group" aria-label="Review type">
+        <button id="generateWeeklyReview" type="button" class="btn">Weekly</button>
+        <button id="generateMonthlyReview" type="button" class="btn">Monthly</button>
+      </div>
+    </div>
+    <div id="reviewEditor" hidden>
+      <label class="review-editor-label" for="reviewDraft">Announcement draft</label>
+      <textarea id="reviewDraft" maxlength="2000" spellcheck="true"></textarea>
+      <div class="review-footer">
+        <span id="reviewCharacterCount" class="analytics-muted">0 / 2,000</span>
+        <button id="sendReviewAnnouncement" type="button" class="confirm-button">Send Announcement</button>
+      </div>
+    </div>
+    <p id="reviewStatus" class="review-status" aria-live="polite">Choose Weekly or Monthly to generate a draft.</p>
   </div>
   <button class="back-button"><span class="btn-icon-content"><i class="fa-solid fa-house" aria-hidden="true"></i><span>Home</span></span></button>
 </div>
