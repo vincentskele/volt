@@ -26,6 +26,17 @@ function localTimeToTimestamp(year, month, day, hour, minute, timeZone) {
   return timestamp;
 }
 
+function resolveCustomReviewSend(localDateTime, timeZone = DEFAULT_TIME_ZONE) {
+  const match = typeof localDateTime === 'string' && /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(localDateTime);
+  if (!match) return null;
+  const [year, month, day, hour, minute] = match.slice(1).map(Number);
+  const timestamp = localTimeToTimestamp(year, month, day, hour, minute, timeZone);
+  const parts = zonedParts(timestamp, timeZone);
+  if (parts.year !== year || parts.month !== month || parts.day !== day
+      || parts.hour !== hour || parts.minute !== minute) return null;
+  return timestamp;
+}
+
 function shiftCalendarDate(year, month, day, days) {
   const shifted = new Date(Date.UTC(year, month - 1, day + days));
   return { year: shifted.getUTCFullYear(), month: shifted.getUTCMonth() + 1, day: shifted.getUTCDate() };
@@ -178,5 +189,5 @@ React below to join the conversation!`;
 
 module.exports = {
   DEFAULT_TIME_ZONE, resolveReviewPeriod, resolveNextReviewSend, normalizeQueuedWeeklySend,
-  buildReviewTemplate, refreshReviewMetrics,
+  buildReviewTemplate, refreshReviewMetrics, resolveCustomReviewSend,
 };

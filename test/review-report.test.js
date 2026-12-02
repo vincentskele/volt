@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   resolveReviewPeriod, resolveNextReviewSend, normalizeQueuedWeeklySend,
-  buildReviewTemplate, refreshReviewMetrics,
+  buildReviewTemplate, refreshReviewMetrics, resolveCustomReviewSend,
 } = require('../review-report');
 
 const NOW = Date.UTC(2026, 10, 30, 18, 30, 0) / 1000; // Monday, Nov 30
@@ -24,6 +24,14 @@ test('monthly reviews use one named calendar month', () => {
 test('standard send slots are Monday noon weekly and first-of-month noon monthly', () => {
   assert.equal(resolveNextReviewSend('weekly', NOW), Date.UTC(2026, 11, 7, 17) / 1000);
   assert.equal(resolveNextReviewSend('monthly', NOW), Date.UTC(2026, 11, 1, 17) / 1000);
+});
+
+test('custom send times use the configured time zone and reject nonexistent times', () => {
+  assert.equal(resolveCustomReviewSend('2026-12-05T10:30'), Date.UTC(2026, 11, 5, 15, 30) / 1000);
+  assert.equal(resolveCustomReviewSend('2026-07-04T10:30', 'America/Los_Angeles'), Date.UTC(2026, 6, 4, 17, 30) / 1000);
+  assert.equal(resolveCustomReviewSend('2026-03-08T02:30'), null);
+  assert.equal(resolveCustomReviewSend('2026-02-30T10:30'), null);
+  assert.equal(resolveCustomReviewSend('2026-12-05T10:30Z'), null);
 });
 
 test('the same closed weekly period stays selected through Monday morning', () => {

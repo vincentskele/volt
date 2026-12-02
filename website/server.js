@@ -21,6 +21,7 @@ const {
   DEFAULT_TIME_ZONE,
   resolveReviewPeriod,
   resolveNextReviewSend,
+  resolveCustomReviewSend,
   normalizeQueuedWeeklySend,
   buildReviewTemplate,
   refreshReviewMetrics,
@@ -180,6 +181,15 @@ const db = new sqlite3.Database(dbPath, (err) => {
 initializeAnalytics(db);
 
 const reviewAnnouncementSchemaReady = new Promise((resolve, reject) => {
+  const finish = (error) => {
+    if (error) {
+      console.error('❌ Error initializing review announcements:', error);
+      reject(error);
+    } else {
+      console.log('✅ Review announcement queue is ready.');
+      resolve();
+    }
+  };
   db.exec(
     `CREATE TABLE IF NOT EXISTS review_announcements (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -189,6 +199,7 @@ const reviewAnnouncementSchemaReady = new Promise((resolve, reject) => {
       content TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued', 'sending', 'sent', 'failed')),
       scheduled_at INTEGER NOT NULL,
+      custom_schedule INTEGER NOT NULL DEFAULT 0,
       approved_by TEXT NOT NULL,
       approved_at INTEGER NOT NULL,
       sent_at INTEGER,
@@ -208,13 +219,12 @@ const reviewAnnouncementSchemaReady = new Promise((resolve, reject) => {
       PRIMARY KEY (type, slot)
     );`,
     (err) => {
-      if (err) {
-        console.error('❌ Error creating review announcement queue:', err);
-        reject(err);
-      } else {
-        console.log('✅ Review announcement queue is ready.');
-        resolve();
-      }
+      if (err) return finish(err);
+      db.all('PRAGMA table_info(review_announcements)', (infoError, columns) => {
+        if (infoError) return finish(infoError);
+        if (columns.some((column) => column.name === 'custom_schedule')) return finish();
+        db.run('ALTER TABLE review_announcements ADD COLUMN custom_schedule INTEGER NOT NULL DEFAULT 0', finish);
+      });
     }
   );
 });
@@ -1313,25 +1323,31 @@ app.post('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req
       && requestedSince > 0 && requestedUntil > requestedSince
       ? { since: requestedSince, until: requestedUntil }
       : currentPeriod;
-    const scheduledAt = resolveNextReviewSend(type, now, REVIEW_SCHEDULE);
+    const customSchedule = Object.hasOwn(req.body || {}, 'customDateTime');
+    const scheduledAt = customSchedule
+      ? resolveCustomReviewSend(req.body.customDateTime, REVIEW_TIME_ZONE)
+      : resolveNextReviewSend(type, now, REVIEW_SCHEDULE);
+    if (customSchedule && (scheduledAt === null || scheduledAt <= now)) {
+      return res.status(400).json({ message: `Choose a valid future date and time in ${REVIEW_TIME_ZONE}.` });
+    }
     if (type === 'weekly') {
       if (requestedSince !== currentPeriod.since || requestedUntil !== currentPeriod.until
-          || req.body?.scheduledAt !== scheduledAt) {
+          || (!customSchedule && req.body?.scheduledAt !== scheduledAt)) {
         return res.status(409).json({ message: 'The weekly send slot changed. Generate a fresh draft before approving.' });
       }
       if (!refreshReviewMetrics(content, {})) {
-        return res.status(400).json({ message: 'Keep the generated statistics and Highlights heading so the final counts can be filled in on Monday.' });
+        return res.status(400).json({ message: 'Keep the generated statistics and Highlights heading so the counts can be refreshed before sending.' });
       }
     }
     const result = await dbRunWithChanges(
       `INSERT INTO review_announcements
-       (type, period_since, period_until, content, scheduled_at, approved_by, approved_at)
-       SELECT ?, ?, ?, ?, ?, ?, ?
+       (type, period_since, period_until, content, scheduled_at, approved_by, approved_at, custom_schedule)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?
        WHERE NOT EXISTS (
          SELECT 1 FROM review_announcements
          WHERE type = ? AND period_since = ? AND status IN ('queued', 'sending', 'sent')
        )`,
-      [type, period.since, period.until, content, scheduledAt, req.user.userId, now, type, period.since]
+      [type, period.since, period.until, content, scheduledAt, req.user.userId, now, Number(customSchedule), type, period.since]
     );
     if (!result.changes) {
       return res.status(409).json({ message: `This ${type} period already has a queued or sent announcement.` });
@@ -3431,7 +3447,8 @@ async function startReviewAnnouncementWorker() {
     // A process may have stopped after claiming an item but before sending it.
     await dbRun(`UPDATE review_announcements SET status = 'queued' WHERE status = 'sending'`);
     const weekly = await dbAll(
-      `SELECT id, scheduled_at, period_until FROM review_announcements WHERE type = 'weekly' AND status = 'queued'`
+      `SELECT id, scheduled_at, period_until FROM review_announcements
+       WHERE type = 'weekly' AND status = 'queued' AND custom_schedule = 0`
     );
     for (const item of weekly) {
       const scheduledAt = normalizeQueuedWeeklySend(item.scheduled_at, item.period_until, REVIEW_SCHEDULE);

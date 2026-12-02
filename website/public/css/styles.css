@@ -3170,15 +3170,25 @@ header h1 {
   flex-wrap: wrap;
 }
 .review-editor-toolbar { justify-content: space-between; margin-bottom: 8px; }
-.review-editor-toolbar .review-editor-label { margin-bottom: 0; }
-.review-draft-controls label { color: #cbd5e1; font-size: .82rem; }
-.review-draft-controls select {
+.review-footer { flex-wrap: wrap; }
+#customReviewSchedule:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.review-draft-controls select,
+#customReviewDateTime {
   padding: 7px 9px;
   border: 1px solid rgba(148, 163, 184, .35);
   border-radius: 6px;
   color: #f8fafc;
   background: #111827;
 }
+#customReviewDateTime { color-scheme: dark; }
+.review-editor-toolbar .review-editor-label { margin-bottom: 0; }
+.review-draft-controls label { color: #cbd5e1; font-size: .82rem; }
 .review-action-button {
   padding: 7px 10px;
   border: 1px solid rgba(45, 212, 191, .45);

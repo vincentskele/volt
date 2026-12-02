@@ -453,8 +453,14 @@
         <div class="review-submit-controls">
           <button id="cancelReviewQueueEdit" type="button" class="review-action-button" hidden>Cancel edit</button>
           <button id="sendReviewAnnouncement" type="button" class="confirm-button">Approve &amp; Queue</button>
+          <button id="openCustomReviewSchedule" type="button" class="review-action-button" aria-controls="customReviewSchedule" aria-expanded="false">Queue for Custom Date</button>
         </div>
       </div>
+      <form id="customReviewSchedule" hidden>
+        <label for="customReviewDateTime">Send date and time <span id="customReviewTimeZone"></span></label>
+        <input id="customReviewDateTime" type="datetime-local" required>
+        <button type="submit" class="confirm-button">Approve &amp; Queue</button>
+      </form>
     </div>
     <p id="reviewStatus" class="review-status" aria-live="polite">Choose Weekly or Monthly to generate a draft.</p>
     <div id="reviewQueue" class="review-queue" aria-live="polite"></div>

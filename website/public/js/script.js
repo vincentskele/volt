@@ -1612,6 +1612,10 @@ function setReviewQueueEditMode(item = null) {
   editingReviewQueueId = item?.id || null;
   if (sendButton) sendButton.textContent = item ? 'Save Queue Edit' : 'Approve & Queue';
   if (cancelButton) cancelButton.hidden = !item;
+  const customButton = document.getElementById('openCustomReviewSchedule');
+  customButton.hidden = Boolean(item);
+  customButton.setAttribute('aria-expanded', 'false');
+  document.getElementById('customReviewSchedule').hidden = true;
 }
 
 function renderReviewDraftSlots() {
@@ -1705,8 +1709,12 @@ function initializeAdminReviews() {
   const panel = document.getElementById('adminReviewsPanel');
   const draft = document.getElementById('reviewDraft');
   const sendButton = document.getElementById('sendReviewAnnouncement');
+  const customButton = document.getElementById('openCustomReviewSchedule');
+  const customForm = document.getElementById('customReviewSchedule');
+  const customDateTime = document.getElementById('customReviewDateTime');
+  const customSubmit = customForm?.querySelector('button[type="submit"]');
   const status = document.getElementById('reviewStatus');
-  if (!panel || !draft || !sendButton || !status) return;
+  if (!panel || !draft || !sendButton || !customButton || !customForm || !customDateTime || !customSubmit || !status) return;
 
   if (!panel.dataset.bound) {
     panel.dataset.bound = 'true';
@@ -1829,7 +1837,16 @@ function initializeAdminReviews() {
         status.textContent = error.message || 'Could not delete the announcement.';
       }
     });
-    sendButton.addEventListener('click', async () => {
+    customButton.addEventListener('click', () => {
+      customForm.hidden = !customForm.hidden;
+      customButton.setAttribute('aria-expanded', String(!customForm.hidden));
+      if (!customForm.hidden) {
+        document.getElementById('customReviewTimeZone').textContent = `(${currentReviewPeriod.timeZone})`;
+        customDateTime.focus();
+      }
+    });
+    async function submitReview(customTime = null) {
+      if (sendButton.disabled) return;
       const content = draft.value.trim();
       if (!content) {
         status.classList.add('review-error');
@@ -1860,7 +1877,10 @@ function initializeAdminReviews() {
         return;
       }
       const hasPlaceholders = /\[(?:Add|Recognize)\b/i.test(content);
-      const scheduledLabel = currentReviewPeriod
+      const timeZone = currentReviewPeriod?.timeZone;
+      const scheduledLabel = customTime
+        ? `${customTime.replace('T', ' at ')} (${timeZone})`
+        : currentReviewPeriod
         ? formatReviewTime(currentReviewScheduledAt, currentReviewPeriod.timeZone)
         : 'the standard send time';
       const confirmation = hasPlaceholders
@@ -1869,6 +1889,7 @@ function initializeAdminReviews() {
       if (!window.confirm(confirmation)) return;
 
       sendButton.disabled = true;
+      customSubmit.disabled = true;
       status.classList.remove('review-error');
       status.textContent = 'Approving announcement…';
       try {
@@ -1881,18 +1902,30 @@ function initializeAdminReviews() {
             periodSince: currentReviewPeriod?.since,
             periodUntil: currentReviewPeriod?.until,
             scheduledAt: currentReviewScheduledAt,
+            ...(customTime ? { customDateTime: customTime } : {}),
           }),
         });
         const payload = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(payload.message || 'Could not queue the announcement.');
-        status.textContent = `Approved and queued for ${formatReviewTime(payload.scheduledAt, currentReviewPeriod?.timeZone)}.`;
+        status.textContent = `Approved and queued for ${formatReviewTime(payload.scheduledAt, timeZone)}.`;
+        if (customTime) {
+          customForm.reset();
+          customForm.hidden = true;
+          customButton.setAttribute('aria-expanded', 'false');
+        }
         await loadReviewQueue();
       } catch (error) {
         status.classList.add('review-error');
         status.textContent = error.message || 'Could not queue the announcement.';
       } finally {
         sendButton.disabled = false;
+        customSubmit.disabled = false;
       }
+    }
+    sendButton.addEventListener('click', () => submitReview());
+    customForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (!customForm.hidden && !editingReviewQueueId) submitReview(customDateTime.value);
     });
   }
 
