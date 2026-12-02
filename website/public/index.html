@@ -432,11 +432,28 @@
       </div>
     </div>
     <div id="reviewEditor" hidden>
-      <label class="review-editor-label" for="reviewDraft">Announcement draft</label>
+      <div class="review-editor-toolbar">
+        <label class="review-editor-label" for="reviewDraft">Announcement draft</label>
+        <div class="review-draft-controls">
+          <label for="reviewDraftSlot">Save slot</label>
+          <select id="reviewDraftSlot" aria-label="Review draft save slot">
+            <option value="1">Slot 1 — empty</option>
+            <option value="2">Slot 2 — empty</option>
+            <option value="3">Slot 3 — empty</option>
+          </select>
+          <button id="saveReviewDraft" type="button" class="review-action-button">Save</button>
+          <button id="loadReviewDraft" type="button" class="review-action-button">Load</button>
+          <button id="clearReviewDraft" type="button" class="review-action-button review-danger-button">Clear slot</button>
+          <button id="resetReviewDraft" type="button" class="review-action-button">Reset draft</button>
+        </div>
+      </div>
       <textarea id="reviewDraft" maxlength="2000" spellcheck="true"></textarea>
       <div class="review-footer">
         <span id="reviewCharacterCount" class="analytics-muted">0 / 2,000</span>
-        <button id="sendReviewAnnouncement" type="button" class="confirm-button">Approve &amp; Queue</button>
+        <div class="review-submit-controls">
+          <button id="cancelReviewQueueEdit" type="button" class="review-action-button" hidden>Cancel edit</button>
+          <button id="sendReviewAnnouncement" type="button" class="confirm-button">Approve &amp; Queue</button>
+        </div>
       </div>
     </div>
     <p id="reviewStatus" class="review-status" aria-live="polite">Choose Weekly or Monthly to generate a draft.</p>

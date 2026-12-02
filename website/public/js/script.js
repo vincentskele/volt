@@ -50,6 +50,9 @@
   let currentReviewType = 'weekly';
   let currentReviewPeriod = null;
   let currentReviewScheduledAt = null;
+  let currentReviewDrafts = [];
+  let currentReviewQueue = [];
+  let editingReviewQueueId = null;
 
   function getAuthToken() {
     return localStorage.getItem('token') || '';
@@ -1603,6 +1606,38 @@ function formatReviewTime(timestamp, timeZone) {
   }).format(new Date(Number(timestamp) * 1000));
 }
 
+function setReviewQueueEditMode(item = null) {
+  const sendButton = document.getElementById('sendReviewAnnouncement');
+  const cancelButton = document.getElementById('cancelReviewQueueEdit');
+  editingReviewQueueId = item?.id || null;
+  if (sendButton) sendButton.textContent = item ? 'Save Queue Edit' : 'Approve & Queue';
+  if (cancelButton) cancelButton.hidden = !item;
+}
+
+function renderReviewDraftSlots() {
+  const select = document.getElementById('reviewDraftSlot');
+  if (!select) return;
+  const selected = select.value || '1';
+  select.innerHTML = [1, 2, 3].map((slot) => {
+    const saved = currentReviewDrafts.find((draft) => Number(draft.slot) === slot);
+    const label = saved
+      ? `Slot ${slot} — saved ${new Date(Number(saved.updatedAt) * 1000).toLocaleDateString()}`
+      : `Slot ${slot} — empty`;
+    return `<option value="${slot}">${escapeHtml(label)}</option>`;
+  }).join('');
+  select.value = selected;
+}
+
+async function loadReviewDraftSlots(type = currentReviewType) {
+  const response = await fetch(`/api/admin/reviews/drafts?type=${encodeURIComponent(type)}`, { headers: getAuthHeaders() });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload.message || 'Could not load saved drafts.');
+  if (type === currentReviewType) {
+    currentReviewDrafts = payload.drafts || [];
+    renderReviewDraftSlots();
+  }
+}
+
 async function loadReviewQueue() {
   const queue = document.getElementById('reviewQueue');
   if (!queue) return;
@@ -1610,7 +1645,8 @@ async function loadReviewQueue() {
     const response = await fetch('/api/admin/reviews/queue', { headers: getAuthHeaders() });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.message || 'Could not load queue.');
-    const active = (payload.announcements || []).filter((item) => item.status !== 'sent').slice(0, 5);
+    currentReviewQueue = payload.announcements || [];
+    const active = currentReviewQueue.filter((item) => item.status !== 'sent').slice(0, 5);
     if (!active.length) {
       queue.innerHTML = '<span class="analytics-muted">No announcements currently queued.</span>';
       return;
@@ -1618,7 +1654,10 @@ async function loadReviewQueue() {
     queue.innerHTML = `<strong>Announcement queue</strong>${active.map((item) => {
       const when = formatReviewTime(item.scheduledAt, payload.timeZone);
       const error = item.lastError ? ` — ${escapeHtml(item.lastError)}` : '';
-      return `<div class="review-queue-item"><span>${escapeHtml(analyticsLabel(item.type))}</span><span>${escapeHtml(item.status)} · ${escapeHtml(when)}${error}</span></div>`;
+      const actions = item.status === 'queued'
+        ? `<span class="review-queue-actions"><button type="button" class="review-action-button" data-review-edit="${item.id}">Edit</button><button type="button" class="review-action-button review-danger-button" data-review-delete="${item.id}">Delete</button></span>`
+        : '';
+      return `<div class="review-queue-item"><span>${escapeHtml(analyticsLabel(item.type))}</span><span class="review-queue-details">${escapeHtml(item.status)} · ${escapeHtml(when)}${error}</span>${actions}</div>`;
     }).join('')}`;
   } catch (error) {
     queue.innerHTML = `<span class="review-error">${escapeHtml(error.message || 'Could not load queue.')}</span>`;
@@ -1642,6 +1681,7 @@ async function generateReviewDraft(type) {
     currentReviewType = payload.type;
     currentReviewPeriod = payload.period;
     currentReviewScheduledAt = payload.scheduledAt;
+    setReviewQueueEditMode();
     draft.value = payload.content;
     editor.hidden = false;
     updateReviewCharacterCount();
@@ -1653,6 +1693,7 @@ async function generateReviewDraft(type) {
     } else {
       status.textContent = `Approval queues this for ${sendTime}.`;
     }
+    await loadReviewDraftSlots(payload.type);
     draft.focus();
   } catch (error) {
     status.classList.add('review-error');
@@ -1672,11 +1713,150 @@ function initializeAdminReviews() {
     document.getElementById('generateWeeklyReview')?.addEventListener('click', () => generateReviewDraft('weekly'));
     document.getElementById('generateMonthlyReview')?.addEventListener('click', () => generateReviewDraft('monthly'));
     draft.addEventListener('input', updateReviewCharacterCount);
+    document.getElementById('resetReviewDraft')?.addEventListener('click', () => generateReviewDraft(currentReviewType));
+    document.getElementById('cancelReviewQueueEdit')?.addEventListener('click', () => generateReviewDraft(currentReviewType));
+    document.getElementById('saveReviewDraft')?.addEventListener('click', async () => {
+      const slot = Number(document.getElementById('reviewDraftSlot')?.value);
+      const content = draft.value.trim();
+      if (!content) {
+        status.classList.add('review-error');
+        status.textContent = 'The draft cannot be empty.';
+        return;
+      }
+      if (currentReviewDrafts.some((item) => Number(item.slot) === slot)
+          && !window.confirm(`Replace ${currentReviewType} draft slot ${slot}?`)) return;
+      try {
+        const response = await fetch(`/api/admin/reviews/drafts/${slot}`, {
+          method: 'PUT',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            type: currentReviewType,
+            content,
+            periodSince: currentReviewPeriod?.since,
+            periodUntil: currentReviewPeriod?.until,
+            scheduledAt: currentReviewScheduledAt,
+          }),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || 'Could not save the draft.');
+        await loadReviewDraftSlots();
+        status.classList.remove('review-error');
+        status.textContent = payload.message;
+      } catch (error) {
+        status.classList.add('review-error');
+        status.textContent = error.message || 'Could not save the draft.';
+      }
+    });
+    document.getElementById('loadReviewDraft')?.addEventListener('click', () => {
+      const slot = Number(document.getElementById('reviewDraftSlot')?.value);
+      const saved = currentReviewDrafts.find((item) => Number(item.slot) === slot);
+      if (!saved) {
+        status.classList.add('review-error');
+        status.textContent = `There is no ${currentReviewType} draft in slot ${slot}.`;
+        return;
+      }
+      draft.value = saved.content;
+      if (saved.periodSince && saved.periodUntil) {
+        currentReviewPeriod = { ...currentReviewPeriod, since: saved.periodSince, until: saved.periodUntil };
+      }
+      if (saved.scheduledAt) currentReviewScheduledAt = saved.scheduledAt;
+      setReviewQueueEditMode();
+      updateReviewCharacterCount();
+      status.classList.remove('review-error');
+      status.textContent = `Loaded ${currentReviewType} draft slot ${slot}.`;
+      draft.focus();
+    });
+    document.getElementById('clearReviewDraft')?.addEventListener('click', async () => {
+      const slot = Number(document.getElementById('reviewDraftSlot')?.value);
+      const saved = currentReviewDrafts.find((item) => Number(item.slot) === slot);
+      if (!saved) {
+        status.classList.remove('review-error');
+        status.textContent = `Draft slot ${slot} is already empty.`;
+        return;
+      }
+      if (!window.confirm(`Clear ${currentReviewType} draft slot ${slot}?`)) return;
+      try {
+        const response = await fetch(`/api/admin/reviews/drafts/${slot}?type=${encodeURIComponent(currentReviewType)}`, {
+          method: 'DELETE', headers: getAuthHeaders(),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || 'Could not clear the draft slot.');
+        await loadReviewDraftSlots();
+        status.classList.remove('review-error');
+        status.textContent = payload.message;
+      } catch (error) {
+        status.classList.add('review-error');
+        status.textContent = error.message || 'Could not clear the draft slot.';
+      }
+    });
+    document.getElementById('reviewQueue')?.addEventListener('click', async (event) => {
+      const editButton = event.target.closest('[data-review-edit]');
+      const deleteButton = event.target.closest('[data-review-delete]');
+      const id = Number(editButton?.dataset.reviewEdit || deleteButton?.dataset.reviewDelete);
+      if (!id) return;
+      const item = currentReviewQueue.find((announcement) => Number(announcement.id) === id);
+      if (!item) return;
+      if (editButton) {
+        currentReviewType = item.type;
+        currentReviewPeriod = {
+          type: item.type,
+          since: item.periodSince,
+          until: item.periodUntil,
+          timeZone: currentReviewPeriod?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone,
+        };
+        currentReviewScheduledAt = item.scheduledAt;
+        draft.value = item.content;
+        document.getElementById('reviewEditor').hidden = false;
+        setReviewQueueEditMode(item);
+        updateReviewCharacterCount();
+        await loadReviewDraftSlots(item.type).catch(() => {});
+        status.classList.remove('review-error');
+        status.textContent = `Editing queued ${item.type} announcement #${item.id}.`;
+        draft.focus();
+        return;
+      }
+      if (!window.confirm(`Delete queued ${item.type} announcement #${item.id}?`)) return;
+      try {
+        const response = await fetch(`/api/admin/reviews/queue/${item.id}`, { method: 'DELETE', headers: getAuthHeaders() });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || 'Could not delete the announcement.');
+        if (editingReviewQueueId === item.id) await generateReviewDraft(item.type);
+        status.classList.remove('review-error');
+        status.textContent = payload.message;
+        await loadReviewQueue();
+      } catch (error) {
+        status.classList.add('review-error');
+        status.textContent = error.message || 'Could not delete the announcement.';
+      }
+    });
     sendButton.addEventListener('click', async () => {
       const content = draft.value.trim();
       if (!content) {
         status.classList.add('review-error');
         status.textContent = 'The announcement cannot be empty.';
+        return;
+      }
+      if (editingReviewQueueId) {
+        if (!window.confirm('Save these changes to the queued announcement?')) return;
+        sendButton.disabled = true;
+        status.classList.remove('review-error');
+        status.textContent = 'Saving queued announcement…';
+        try {
+          const response = await fetch(`/api/admin/reviews/queue/${editingReviewQueueId}`, {
+            method: 'PATCH',
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ content }),
+          });
+          const payload = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(payload.message || 'Could not update the announcement.');
+          status.textContent = payload.message;
+          await loadReviewQueue();
+        } catch (error) {
+          status.classList.add('review-error');
+          status.textContent = error.message || 'Could not update the announcement.';
+        } finally {
+          sendButton.disabled = false;
+        }
         return;
       }
       const hasPlaceholders = /\[(?:Add|Recognize)\b/i.test(content);

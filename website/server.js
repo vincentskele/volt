@@ -180,7 +180,7 @@ const db = new sqlite3.Database(dbPath, (err) => {
 initializeAnalytics(db);
 
 const reviewAnnouncementSchemaReady = new Promise((resolve, reject) => {
-  db.run(
+  db.exec(
     `CREATE TABLE IF NOT EXISTS review_announcements (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       type TEXT NOT NULL CHECK(type IN ('weekly', 'monthly')),
@@ -195,7 +195,18 @@ const reviewAnnouncementSchemaReady = new Promise((resolve, reject) => {
       message_id TEXT,
       last_error TEXT,
       created_at INTEGER DEFAULT (strftime('%s', 'now'))
-    )`,
+    );
+    CREATE TABLE IF NOT EXISTS review_drafts (
+      type TEXT NOT NULL CHECK(type IN ('weekly', 'monthly')),
+      slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 3),
+      content TEXT NOT NULL,
+      period_since INTEGER,
+      period_until INTEGER,
+      scheduled_at INTEGER,
+      saved_by TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (type, slot)
+    );`,
     (err) => {
       if (err) {
         console.error('❌ Error creating review announcement queue:', err);
@@ -1206,7 +1217,7 @@ app.get('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req,
   try {
     await reviewAnnouncementSchemaReady;
     const rows = await dbAll(
-      `SELECT id, type, period_since AS periodSince, period_until AS periodUntil,
+      `SELECT id, type, period_since AS periodSince, period_until AS periodUntil, content,
               status, scheduled_at AS scheduledAt, sent_at AS sentAt, message_id AS messageId, last_error AS lastError
        FROM review_announcements
        ORDER BY created_at DESC LIMIT 12`
@@ -1215,6 +1226,70 @@ app.get('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req,
   } catch (error) {
     console.error('Failed to load review announcement queue:', error);
     return res.status(500).json({ message: 'Could not load the announcement queue.' });
+  }
+});
+
+app.get('/api/admin/reviews/drafts', authenticateToken, requireAdmin, async (req, res) => {
+  const type = String(req.query.type || 'weekly');
+  if (!['weekly', 'monthly'].includes(type)) return res.status(400).json({ message: 'Invalid review type.' });
+  try {
+    await reviewAnnouncementSchemaReady;
+    const drafts = await dbAll(
+      `SELECT slot, content, period_since AS periodSince, period_until AS periodUntil,
+              scheduled_at AS scheduledAt, updated_at AS updatedAt
+       FROM review_drafts WHERE type = ? ORDER BY slot`,
+      [type]
+    );
+    return res.json({ type, drafts });
+  } catch (error) {
+    console.error('Failed to load review drafts:', error);
+    return res.status(500).json({ message: 'Could not load saved drafts.' });
+  }
+});
+
+app.put('/api/admin/reviews/drafts/:slot', authenticateToken, requireAdmin, async (req, res) => {
+  const slot = Number(req.params.slot);
+  const type = String(req.body?.type || 'weekly');
+  const content = String(req.body?.content || '').trim();
+  if (!Number.isInteger(slot) || slot < 1 || slot > 3) return res.status(400).json({ message: 'Draft slot must be 1, 2, or 3.' });
+  if (!['weekly', 'monthly'].includes(type)) return res.status(400).json({ message: 'Invalid review type.' });
+  if (!content) return res.status(400).json({ message: 'Draft cannot be empty.' });
+  if (content.length > 2000) return res.status(400).json({ message: 'Draft must be 2,000 characters or fewer.' });
+  const periodSince = Number.isInteger(Number(req.body?.periodSince)) ? Number(req.body.periodSince) : null;
+  const periodUntil = Number.isInteger(Number(req.body?.periodUntil)) ? Number(req.body.periodUntil) : null;
+  const scheduledAt = Number.isInteger(Number(req.body?.scheduledAt)) ? Number(req.body.scheduledAt) : null;
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    await reviewAnnouncementSchemaReady;
+    await dbRun(
+      `INSERT INTO review_drafts
+       (type, slot, content, period_since, period_until, scheduled_at, saved_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(type, slot) DO UPDATE SET
+         content = excluded.content, period_since = excluded.period_since,
+         period_until = excluded.period_until, scheduled_at = excluded.scheduled_at,
+         saved_by = excluded.saved_by, updated_at = excluded.updated_at`,
+      [type, slot, content, periodSince, periodUntil, scheduledAt, req.user.userId, now]
+    );
+    return res.json({ message: `Saved to ${type} draft slot ${slot}.`, slot, updatedAt: now });
+  } catch (error) {
+    console.error('Failed to save review draft:', error);
+    return res.status(500).json({ message: 'Could not save the draft.' });
+  }
+});
+
+app.delete('/api/admin/reviews/drafts/:slot', authenticateToken, requireAdmin, async (req, res) => {
+  const slot = Number(req.params.slot);
+  const type = String(req.query.type || 'weekly');
+  if (!Number.isInteger(slot) || slot < 1 || slot > 3) return res.status(400).json({ message: 'Draft slot must be 1, 2, or 3.' });
+  if (!['weekly', 'monthly'].includes(type)) return res.status(400).json({ message: 'Invalid review type.' });
+  try {
+    await reviewAnnouncementSchemaReady;
+    await dbRun(`DELETE FROM review_drafts WHERE type = ? AND slot = ?`, [type, slot]);
+    return res.json({ message: `Cleared ${type} draft slot ${slot}.` });
+  } catch (error) {
+    console.error('Failed to clear review draft:', error);
+    return res.status(500).json({ message: 'Could not clear the draft slot.' });
   }
 });
 
@@ -1269,6 +1344,53 @@ app.post('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req
   } catch (error) {
     console.error('Failed to queue review announcement:', error);
     return res.status(500).json({ message: 'Could not queue the announcement.' });
+  }
+});
+
+app.patch('/api/admin/reviews/queue/:id', authenticateToken, requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  const content = String(req.body?.content || '').trim();
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Invalid announcement ID.' });
+  if (!content) return res.status(400).json({ message: 'Announcement cannot be empty.' });
+  if (content.length > 2000) return res.status(400).json({ message: 'Announcement must be 2,000 characters or fewer.' });
+  try {
+    await reviewAnnouncementSchemaReady;
+    const announcement = await dbGet(`SELECT id, type, status FROM review_announcements WHERE id = ?`, [id]);
+    if (!announcement) return res.status(404).json({ message: 'Announcement not found.' });
+    if (announcement.status !== 'queued') return res.status(409).json({ message: 'Only queued announcements can be edited.' });
+    if (announcement.type === 'weekly' && !refreshReviewMetrics(content, {})) {
+      return res.status(400).json({ message: 'Keep the generated statistics and Highlights heading so the final counts can be refreshed before sending.' });
+    }
+    const result = await dbRunWithChanges(
+      `UPDATE review_announcements SET content = ?, last_error = NULL WHERE id = ? AND status = 'queued'`,
+      [content, id]
+    );
+    if (!result.changes) return res.status(409).json({ message: 'This announcement is no longer queued.' });
+    await logAdminChange(req.user.userId, `Review announcement edited (#${id})`, ['Queued content updated']);
+    return res.json({ message: 'Queued announcement updated.' });
+  } catch (error) {
+    console.error(`Failed to edit queued review announcement #${id}:`, error);
+    return res.status(500).json({ message: 'Could not update the queued announcement.' });
+  }
+});
+
+app.delete('/api/admin/reviews/queue/:id', authenticateToken, requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Invalid announcement ID.' });
+  try {
+    await reviewAnnouncementSchemaReady;
+    const result = await dbRunWithChanges(`DELETE FROM review_announcements WHERE id = ? AND status = 'queued'`, [id]);
+    if (!result.changes) {
+      const existing = await dbGet(`SELECT status FROM review_announcements WHERE id = ?`, [id]);
+      return res.status(existing ? 409 : 404).json({
+        message: existing ? 'Only queued announcements can be deleted.' : 'Announcement not found.',
+      });
+    }
+    await logAdminChange(req.user.userId, `Review announcement deleted (#${id})`, ['Removed from queue']);
+    return res.json({ message: 'Queued announcement deleted.' });
+  } catch (error) {
+    console.error(`Failed to delete queued review announcement #${id}:`, error);
+    return res.status(500).json({ message: 'Could not delete the queued announcement.' });
   }
 });
 
