@@ -89,11 +89,11 @@ Happy botting!
 
 XP rewards and limits use the `XP_*` settings documented in `.env.example`. Defaults match the live progression rules; `XP_GENERIC_VOLT_SOURCES` is an explicit allowlist and defaults to `community_reward`. Sources that represent transfers, deposits, withdrawals, administration, giveaways, raffles, games, purchases, or unknown rewards are not eligible.
 
-The additive SQLite migration runs at application startup. Historical XP is separate and never runs automatically. First choose a fixed cutoff, inspect the dry-run report, preserve that cutoff, and only then apply it:
+The additive SQLite migration runs at application startup. Run the historical backfill separately. It scans from the oldest verifiable records up to the first recorded live XP, or up to the current time if the ledger is empty. Use the dry-run report's cutoff when applying so both runs cover the same records. The first apply saves that cutoff for future retries.
 
 ```bash
-npm run xp:backfill -- --cutoff 2026-01-01T00:00:00Z
-npm run xp:backfill -- --cutoff 2026-01-01T00:00:00Z --apply
+npm run xp:backfill
+npm run xp:backfill -- --apply --cutoff <cutoff-from-dry-run>
 ```
 
 Set `VOLT_DB_PATH` to target a non-default database. Back up the database before applying a production backfill. Repeating the same apply is safe: source-compatible idempotency keys prevent duplicate XP.
