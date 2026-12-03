@@ -16,6 +16,7 @@ const {
   validateTitleGiveawayPrize,
 } = require('../commands/giveaway/title-giveaway');
 const { initializeAnalytics } = require('../analytics');
+const { registerDirectMessages } = require('./direct-messages');
 const { resolveAnalyticsRange } = require('../analytics-range');
 const {
   DEFAULT_TIME_ZONE,
@@ -2232,6 +2233,21 @@ app.post('/api/chat/messages', authenticateToken, async (req, res) => {
   }
 });
 
+app.delete('/api/chat/messages/:id', authenticatePrivateChat, requireAdmin, async (req, res) => {
+  const { id } = req.params;
+  if (!/^\d+$/.test(id) || !Number.isSafeInteger(Number(id)) || Number(id) < 1) {
+    return res.status(400).json({ message: 'Invalid message ID.' });
+  }
+  try {
+    const result = await dbRunWithChanges('DELETE FROM chat_messages WHERE id = ?', [Number(id)]);
+    if (!result.changes) return res.status(404).json({ message: 'Message has already been removed.' });
+    return res.json({ success: true });
+  } catch (error) {
+    console.error('Failed to remove public chat message:', error);
+    return res.status(500).json({ message: 'Could not remove this message.' });
+  }
+});
+
 /**
  * POST /api/chat/ping
  * Updates chat presence (authenticated).
@@ -3301,6 +3317,20 @@ const dbRun = util.promisify(db.run).bind(db);
 // Promisify the db.get method for easier async/await usage
 const dbGet = util.promisify(db.get).bind(db);
 const dbAll = util.promisify(db.all).bind(db);
+
+function authenticatePrivateChat(req, res, next) {
+  if (!process.env.JWT_SECRET || SECRET_KEY === 'your-very-secure-secret') {
+    return res.status(503).json({ message: 'This chat action is unavailable.' });
+  }
+  return authenticateToken(req, res, next);
+}
+
+registerDirectMessages(app, {
+  db, dbAll, dbGet, dbRun, dbRunWithChanges,
+  authenticate: authenticatePrivateChat,
+  requireAdmin,
+  findHolder: findHolderByDiscordId,
+});
 
 function dbRunWithChanges(sql, params = []) {
   return new Promise((resolve, reject) => {

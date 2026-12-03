@@ -300,6 +300,7 @@
     <button class="btn admin-toggle" data-target="adminCallAttendancePanel"><span class="btn-icon-content"><i class="fa-solid fa-headset" aria-hidden="true"></i><span>Call Attendance</span></span></button>
     <button class="btn admin-toggle" data-target="adminAnalyticsPanel"><span class="btn-icon-content"><i class="fa-solid fa-chart-line" aria-hidden="true"></i><span>Analytics</span></span></button>
     <button class="btn admin-toggle" data-target="adminReviewsPanel"><span class="btn-icon-content"><i class="fa-solid fa-bullhorn" aria-hidden="true"></i><span>Reviews</span></span></button>
+    <button class="btn admin-toggle" data-target="adminChatReportsPanel">DM Reports</button>
   </div>
 
   <div id="adminSubmissionsPanel" class="admin-panel" style="display: none;">
@@ -372,6 +373,12 @@
   <div id="adminCallAttendancePanel" class="admin-panel" style="display: none;">
     <h3>🎙️ Call Attendance</h3>
     <div id="adminCallAttendanceList" class="admin-list"></div>
+  </div>
+  <div id="adminChatReportsPanel" class="admin-panel" style="display: none;">
+    <h3>DM Reports</h3>
+    <button id="refreshChatReports" type="button" class="btn">Refresh</button>
+    <p id="adminChatReportStatus" class="chat-moderation-status" role="status"></p>
+    <div id="adminChatReportList" class="chat-report-list"></div>
   </div>
   <div id="adminAnalyticsPanel" class="admin-panel" style="display: none;">
     <div class="analytics-heading">
@@ -470,21 +477,71 @@
 
 <!-- Chat Section -->
 <div id="chatSection" class="content" style="display: none;">
-  <h2>💬 Chat</h2>
+  <div class="chat-heading">
+    <div>
+      <p id="chatChannelLabel" class="chat-eyebrow">Community channel</p>
+      <h2 id="chatTitle" tabindex="-1">Robo Lounge</h2>
+      <p id="chatSubtitle" class="chat-subtitle">Catch up with the crew and share what you are working on.</p>
+    </div>
+    <div class="chat-heading-actions">
+      <button id="chatLoungeButton" type="button" class="btn" hidden>Robo Lounge</button>
+      <div class="chat-connection" role="status" aria-live="polite">
+        <span class="chat-connection-dot" aria-hidden="true"></span>
+        <span id="chatConnectionText">Connecting...</span>
+      </div>
+    </div>
+  </div>
   <div class="chat-layout">
     <div class="chat-main">
-      <div id="chatMessages" class="chat-messages"></div>
+      <div class="chat-transcript">
+        <div id="chatMessages" class="chat-messages" role="log" aria-live="polite" aria-label="Chat messages">
+          <div class="chat-state">Loading transmission...</div>
+        </div>
+        <button id="chatNewMessages" class="chat-new-messages" type="button" hidden>New messages</button>
+      </div>
+      <form id="chatForm" class="chat-composer">
+        <label class="chat-composer-label" for="chatInput">Message</label>
+        <div class="chat-input-row">
+          <textarea id="chatInput" rows="1" placeholder="Type a message..." maxlength="500" aria-describedby="chatComposerHint chatCharacterCount"></textarea>
+          <button id="sendChatButton" class="btn chat-send-button" type="submit"><span class="btn-icon-content"><i class="fa-solid fa-paper-plane" aria-hidden="true"></i><span>Send</span></span></button>
+        </div>
+        <div class="chat-composer-meta">
+          <span id="chatComposerHint">Enter to send · Shift + Enter for a new line</span>
+          <span id="chatCharacterCount">0 / 500</span>
+        </div>
+      </form>
+      <p id="chatActionStatus" class="chat-moderation-status" role="status"></p>
     </div>
     <aside class="chat-sidebar">
-      <h3>Online</h3>
-      <ul id="chatOnlineList" class="chat-list"></ul>
+      <div id="chatPresencePanel">
+        <div class="chat-sidebar-heading">
+          <h3>Online now</h3>
+          <span id="chatOnlineCount" class="chat-online-count">0</span>
+        </div>
+        <ul id="chatOnlineList" class="chat-list"></ul>
+      </div>
+      <div class="chat-inbox">
+        <h3>Direct messages</h3>
+        <ul id="chatConversationList" class="chat-list chat-conversation-list">
+          <li class="chat-inbox-state">Loading conversations…</li>
+        </ul>
+      </div>
     </aside>
   </div>
-  <div class="chat-input-row">
-    <input id="chatInput" type="text" placeholder="Type a message..." maxlength="500" />
-    <button id="sendChatButton" class="btn"><span class="btn-icon-content"><i class="fa-solid fa-paper-plane" aria-hidden="true"></i><span>Send</span></span></button>
-  </div>
   <button class="back-button"><span class="btn-icon-content"><i class="fa-solid fa-house" aria-hidden="true"></i><span>Home</span></span></button>
+  <dialog id="chatReportDialog" class="chat-report-dialog" aria-labelledby="chatReportTitle">
+    <form id="chatReportForm">
+      <h3 id="chatReportTitle">Report message</h3>
+      <p>Volt admins will see this message, who sent it, and your reason for reporting it.</p>
+      <label for="chatReportReason">Reason (optional)</label>
+      <textarea id="chatReportReason" rows="3" maxlength="500"></textarea>
+      <p id="chatReportStatus" class="chat-moderation-status" role="status"></p>
+      <div class="chat-report-actions">
+        <button id="cancelChatReport" type="button">Cancel</button>
+        <button id="submitChatReport" type="submit">Send report</button>
+      </div>
+    </form>
+  </dialog>
 </div>
 
 
@@ -715,6 +772,7 @@
   </div>
   <div class="profile-actions">
     <button id="editUserProfileButton" class="btn text-sm font-bold" style="display: none;"><span class="btn-icon-content"><i class="fa-solid fa-user-pen" aria-hidden="true"></i><span>Edit Profile</span></span></button>
+    <button id="messageProfileButton" type="button" class="btn text-sm font-bold" hidden><span class="btn-icon-content"><i class="fa-solid fa-envelope" aria-hidden="true"></i><span>Message</span></span></button>
     <button id="viewSolariansButton" class="btn text-sm font-bold"><span class="btn-icon-content"><i class="fa-solid fa-people-group" aria-hidden="true"></i><span>View All 0 Solarians</span></span></button>
     <button id="viewProfileInventoryButton" class="btn text-sm font-bold"><span class="btn-icon-content"><i class="fa-solid fa-box-open" aria-hidden="true"></i><span>View Inventory</span></span></button>
   </div>
