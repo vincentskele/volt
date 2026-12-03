@@ -315,50 +315,48 @@
 // Leaderboard Section (Clickable to view user's inventory)
 // ------------------------------
 const showLeaderboardButton = document.getElementById('showLeaderboardButton');
+async function loadLeaderboard() {
+  const leaderboardList = document.getElementById('leaderboardList');
+  const mode = document.getElementById('leaderboardMode')?.value || 'volts';
+  if (!leaderboardList) return;
+  leaderboardList.innerHTML = '<li>Loading leaderboard…</li>';
+  try {
+    const response = await fetch(`/api/leaderboard?mode=${encodeURIComponent(mode)}&limit=25`);
+    if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+    const leaderboard = await response.json();
+    leaderboardList.innerHTML = '';
+    leaderboard.forEach((entry, index) => {
+      const item = document.createElement('div');
+      item.className = 'leaderboard-item';
+      item.style.cursor = 'pointer';
+      item.addEventListener('click', () => {
+        fetchUserHoldingsFor(entry.userID);
+        if (typeof showSection === 'function') showSection('userProfileSection', { profileUserId: entry.userID });
+      });
+      const details = mode === 'volts'
+        ? `Solarian: ${entry.wallet} | Battery Bank: ${entry.bank} | Total: ${entry.totalBalance}`
+        : `${formatAnalyticsNumber(entry.rankedXP)} XP · Level ${entry.level} · ${escapeHtml(entry.title)}`;
+      item.innerHTML = `
+        <span class="rank">${index + 1}. </span>
+        <span class="user-tag">${escapeHtml(entry.userTag || entry.username || entry.userID)}</span>
+        <span class="details">${details}</span>
+      `;
+      leaderboardList.appendChild(item);
+    });
+    if (!leaderboard.length) leaderboardList.innerHTML = '<li>No progression data is available yet.</li>';
+  } catch (error) {
+    console.error('Error fetching leaderboard:', error);
+    leaderboardList.textContent = 'Failed to load leaderboard.';
+  }
+}
+
 if (showLeaderboardButton) {
   showLeaderboardButton.addEventListener('click', () => {
-    const leaderboardList = document.getElementById('leaderboardList');
-    fetch('/api/leaderboard')
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(`HTTP error! status: ${response.status}`);
-        }
-        return response.json();
-      })
-      .then((leaderboard) => {
-        leaderboardList.innerHTML = '';
-        leaderboard.forEach((entry, index) => {
-          const item = document.createElement('div');
-          item.className = 'leaderboard-item';
-          item.style.cursor = 'pointer'; // Indicates that the item is clickable
-
-          // When clicked, fetch and display the profile for that user
-          item.addEventListener('click', () => {
-            fetchUserHoldingsFor(entry.userID);
-            if (typeof showSection === 'function') {
-              showSection('userProfileSection', { profileUserId: entry.userID });
-            }
-          });
-
-          // Create the content for this leaderboard entry
-          const totalBalance = entry.wallet + entry.bank;
-          item.innerHTML = `
-            <span class="rank">${index + 1}. </span>
-            <span class="user-tag">${entry.userTag}</span> 
-            <span class="details">
-              Solarian: ${entry.wallet} | Battery Bank: ${entry.bank} | Total: ${totalBalance}
-            </span>
-          `;
-          leaderboardList.appendChild(item);
-        });
-      })
-      .catch((error) => {
-        console.error('Error fetching leaderboard:', error);
-        leaderboardList.textContent = 'Failed to load leaderboard.';
-      });
+    void loadLeaderboard();
     showSection('leaderboard');
   });
 }
+document.getElementById('leaderboardMode')?.addEventListener('change', () => void loadLeaderboard());
 
 /**
  * Fetches and displays the inventory for the given user.
@@ -2108,6 +2106,23 @@ async function loadAdminAnalytics() {
     ];
     renderAnalyticsStats('analyticsSummary', stats, data.redemptionItems || []);
 
+    const progression = data.progression || {};
+    const progressionElement = document.getElementById('analyticsProgression');
+    if (progressionElement) {
+      const sourceRows = (progression.sourceDistribution || []).slice(0, 6)
+        .map((source) => `${escapeHtml(analyticsLabel(source.source))}: ${formatAnalyticsNumber(source.xp)} XP`).join(' · ');
+      progressionElement.innerHTML = `
+        <div class="analytics-insight-grid">
+          <div><strong>${formatAnalyticsNumber(progression.totalXP || 0)}</strong><span>XP awarded</span></div>
+          <div><strong>${formatAnalyticsNumber(progression.activeMembers || 0)}</strong><span>XP earners</span></div>
+          <div><strong>${formatAnalyticsNumber(progression.averageLevel || 1)}</strong><span>Average level</span></div>
+          <div><strong>${formatAnalyticsNumber(progression.membersReachingLevels || 0)}</strong><span>Members leveling up</span></div>
+        </div>
+        <p class="analytics-muted">${sourceRows || 'No XP activity in this period.'}</p>
+        <p class="analytics-muted">Consistency completion: weekly ${formatAnalyticsNumber(progression.consistencyRates?.weekly || 0)}% · monthly ${formatAnalyticsNumber(progression.consistencyRates?.monthly || 0)}%</p>
+      `;
+    }
+
     const activity = [
       ['Quests completed', data.activity.quests],
       ['Shop items purchased', data.activity.shopPurchases],
@@ -2212,6 +2227,29 @@ async function loadMyStats() {
       ['Shop items purchased', data.summary.purchases, 'Total purchases'],
     ];
     renderAnalyticsStats('myStatsSummary', stats, data.redemptionItems || []);
+
+    const xp = data.progression;
+    const progressionElement = document.getElementById('myStatsProgression');
+    if (progressionElement && xp) {
+      progressionElement.innerHTML = `
+        <div class="progression-heading"><strong>Level ${xp.level} · ${escapeHtml(xp.title)}</strong><span>${formatAnalyticsNumber(xp.lifetimeXP)} XP</span></div>
+        <div class="xp-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${xp.progressPercent}"><span style="width:${Math.max(0, Math.min(100, Number(xp.progressPercent)))}%"></span></div>
+        <div class="progression-meta"><span>${formatAnalyticsNumber(xp.xpRemaining)} XP to level ${xp.level + 1}</span><span>${xp.activity.currentStreak} day streak · best ${xp.activity.longestStreak}</span></div>
+        <div class="progression-consistency"><span>Week ${xp.activity.weekActiveDays}/${xp.activity.weeklyGoal}</span><span>Month ${xp.activity.monthActiveDays}/${xp.activity.monthlyGoal}</span><span>${xp.nextMilestone ? `Next title: ${escapeHtml(xp.nextMilestone.title)} (L${xp.nextMilestone.level})` : 'Highest title reached'}</span></div>
+      `;
+    }
+    const xpSources = document.getElementById('myStatsXpSources');
+    if (xpSources) {
+      xpSources.innerHTML = xp?.breakdown?.length
+        ? xp.breakdown.map((source) => `<div class="analytics-row"><span>${escapeHtml(analyticsLabel(source.source))}</span><strong>${formatAnalyticsNumber(source.xp)} XP</strong></div>`).join('')
+        : '<p class="analytics-muted">No XP has been earned yet.</p>';
+    }
+    const xpRecent = document.getElementById('myStatsXpRecent');
+    if (xpRecent) {
+      xpRecent.innerHTML = xp?.recent?.length
+        ? xp.recent.map((entry) => `<div class="analytics-event"><strong>${escapeHtml(analyticsLabel(entry.source))} · ${entry.amount > 0 ? '+' : ''}${formatAnalyticsNumber(entry.amount)} XP</strong><small>${escapeHtml(new Date(entry.activityAt * 1000).toLocaleString())}</small></div>`).join('')
+        : '<p class="analytics-muted">No recent XP activity.</p>';
+    }
 
     document.getElementById('myStatsSources').innerHTML = data.rewardSources.length
       ? data.rewardSources.map((source) => `<div class="analytics-row"><span>${escapeHtml(analyticsLabel(source.source))}</span><strong>⚡${formatAnalyticsNumber(source.amount)}</strong></div>`).join('')
@@ -5629,6 +5667,27 @@ function renderUserProfileDetails(holder) {
   }
 }
 
+async function renderUserProfileProgression(userId, expectedVersion = profileLoadVersion) {
+  const container = document.getElementById('userProfileProgression');
+  if (!container) return;
+  container.hidden = true;
+  if (!userId) return;
+  try {
+    const response = await fetch(`/api/progression/${encodeURIComponent(userId)}`, { headers: getAuthHeaders() });
+    if (!response.ok || expectedVersion !== profileLoadVersion) return;
+    const xp = await response.json();
+    if (expectedVersion !== profileLoadVersion) return;
+    container.innerHTML = `
+      <div class="progression-heading"><strong>Level ${xp.level} · ${escapeHtml(xp.title)}</strong><span>${formatAnalyticsNumber(xp.lifetimeXP)} XP</span></div>
+      <div class="xp-progress" role="progressbar" aria-label="Progress to next level" aria-valuenow="${xp.progressPercent}" aria-valuemin="0" aria-valuemax="100"><span style="width:${Math.max(0, Math.min(100, Number(xp.progressPercent)))}%"></span></div>
+      <div class="progression-meta"><span>${formatAnalyticsNumber(xp.xpRemaining)} XP to level ${xp.level + 1}</span></div>
+    `;
+    container.hidden = false;
+  } catch (error) {
+    console.warn('Could not load profile progression:', error);
+  }
+}
+
 function syncEditProfileButtonVisibility() {
   const editButton = document.getElementById('editUserProfileButton');
   if (!editButton) return;
@@ -7331,6 +7390,7 @@ async function loadUserHoldingsFromUrl(fetchUrl, fallbackUserId = null, routePat
     }
     hydrateUserAvatar(resolvedUserId, profileAvatar, profileTag);
     renderUserProfileDetails(holder);
+    void renderUserProfileProgression(resolvedUserId, version);
     syncEditProfileButtonVisibility();
     if (messageProfileButton) messageProfileButton.hidden = !canMessageMember(resolvedUserId);
 

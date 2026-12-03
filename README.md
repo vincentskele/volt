@@ -6,6 +6,7 @@ Volt is an open source Discord bot and Web Dashboard designed by RoboDAO for Rob
 - **Volt System**: Manage Volts with commands like deposit, withdraw, and give.
 - **Shop System**: Buy, sell, and redeem items.
 - **Jobs**: Assign jobs to Solarians for Volts.
+- **Member progression**: Permanent XP, levels, Solarian milestone titles, activity streaks, and consistency rewards.
 - **Web UI**: Dynamic dashboard page including leaderboard, adminlist, shop, job list, giveaway list, and daily task page. User instructions are also described in the dashboard.
 
 ## Prerequisites
@@ -53,6 +54,7 @@ Follow these steps to set up PizzaBot on your server:
 - **`drain @username`**: Attempt to drain another Solarian's Volts.
 - **`give @username <amount>`**: Transfer Volts to another Solarian.
 - **`leaderboard`**: Shows top 10 total balances.
+- **`level [@member]`**: Shows level, title, lifetime XP, and consistency progress.
 
 ### Shop & Inventory
 - **`shop`**: View items available for sale.
@@ -82,4 +84,17 @@ Feel free to contribute to Volt! Submit pull requests or create issues for any b
 
 ---
 Happy botting!
+
+## XP configuration and historical backfill
+
+XP rewards and limits use the `XP_*` settings documented in `.env.example`. Defaults match the live progression rules; `XP_GENERIC_VOLT_SOURCES` is an explicit allowlist and defaults to `community_reward`. Sources that represent transfers, deposits, withdrawals, administration, giveaways, raffles, games, purchases, or unknown rewards are not eligible.
+
+The additive SQLite migration runs at application startup. Historical XP is separate and never runs automatically. First choose a fixed cutoff, inspect the dry-run report, preserve that cutoff, and only then apply it:
+
+```bash
+npm run xp:backfill -- --cutoff 2026-01-01T00:00:00Z
+npm run xp:backfill -- --cutoff 2026-01-01T00:00:00Z --apply
+```
+
+Set `VOLT_DB_PATH` to target a non-default database. Back up the database before applying a production backfill. Repeating the same apply is safe: source-compatible idempotency keys prevent duplicate XP.
 

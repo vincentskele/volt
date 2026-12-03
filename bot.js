@@ -81,6 +81,9 @@ const {
   setDaoCallPresence,
   getDaoCallProgress,
   awardDaoCallAttendance,
+  awardXP,
+  awardCappedXP,
+  progressionConfig,
 } = require('./db');
 
 // Safe chunked timer — handles giveaways longer than Node's 24.8 day setTimeout cap
@@ -787,7 +790,7 @@ scheduleMidnightReset();
 // 📩 MESSAGE-BASED REWARDS + FIRST MESSAGE BONUS
 // ==========================
 client.on('messageCreate', async (message) => {
-  if (!message.guild) return;
+  if (!message.guild || message.author.bot) return;
   // Allowed roles filter check:
   if (!(await userHasAllowedRole(message.author, message.guild))) return;
 
@@ -809,6 +812,35 @@ client.on('messageCreate', async (message) => {
   // Determine if the current channel qualifies for a bonus.
   // If no bonus channel is set, allow bonus in any channel.
   const inBonusChannel = !FIRST_MESSAGE_BONUS_CHANNEL || message.channel.id === FIRST_MESSAGE_BONUS_CHANNEL;
+
+  if (inBonusChannel) {
+    await awardXP({
+      userId,
+      amount: progressionConfig.rewards.firstMessage,
+      source: 'first_message',
+      idempotencyKey: `first-message:${userId}:${today}`,
+      activityAt: Math.floor(message.createdTimestamp / 1000),
+      qualifiesActiveDay: true,
+      referenceType: 'discord_message',
+      referenceId: message.id,
+      metadata: { channelId: message.channel.id },
+    }).catch((error) => console.error('Failed to award first-message XP:', error));
+  }
+
+  if (allowedChannels.includes(message.channel.id)) {
+    await awardCappedXP({
+      userId,
+      amount: progressionConfig.rewards.message,
+      source: 'message',
+      idempotencyKey: `message:${message.id}`,
+      activityAt: Math.floor(message.createdTimestamp / 1000),
+      qualifiesActiveDay: true,
+      referenceType: 'discord_message',
+      referenceId: message.id,
+      metadata: { channelId: message.channel.id },
+    }, progressionConfig.limits.messagesPerDay)
+      .catch((error) => console.error('Failed to award message XP:', error));
+  }
 
   // 🎁 Award first message bonus if not already given and if in a bonus-eligible channel.
   if (!userData.firstMessageBonusGiven && inBonusChannel) {
@@ -833,7 +865,8 @@ client.on('messageCreate', async (message) => {
 // ==========================
 client.on('messageReactionAdd', async (reaction, user) => {
   if (user.bot) return;
-  if (reaction.message.guild && !(await userHasAllowedRole(user, reaction.message.guild))) return;
+  if (!reaction.message.guild) return;
+  if (!(await userHasAllowedRole(user, reaction.message.guild))) return;
 
   // Ensure reaction happened in the defined reward channel
   if (reaction.message.channel.id !== REACTION_REWARD_CHANNEL) return;
@@ -841,6 +874,18 @@ client.on('messageReactionAdd', async (reaction, user) => {
   const userId = user.id;
   // Use EST-based date here
   const today = getESTDateString();
+
+  await awardXP({
+    userId,
+    amount: progressionConfig.rewards.reaction,
+    source: 'reaction',
+    idempotencyKey: `reaction:${userId}:${today}`,
+    activityAt: Math.floor(Date.now() / 1000),
+    qualifiesActiveDay: true,
+    referenceType: 'discord_message',
+    referenceId: reaction.message.id,
+    metadata: { channelId: reaction.message.channel.id, emoji: reaction.emoji.name },
+  }).catch((error) => console.error('Failed to award reaction XP:', error));
 
   // Get or initialize user data
   if (!userMessageCounts.has(userId)) {
@@ -1346,7 +1391,12 @@ async function askTriviaQuestion(channel, transmissionMessage, rewardAmount) {
       await deleteTriviaSetupMessages(setupMessages);
       if (activeTriviaCleanupMessages === setupMessages) activeTriviaCleanupMessages = [];
       try {
-        await updateWallet(msg.author.id, rewardAmount, { eventType: 'earned', source: 'trivia' });
+        await updateWallet(msg.author.id, rewardAmount, {
+          eventType: 'earned',
+          source: 'trivia',
+          uniqueKey: `trivia:${questionMessage.id}:${msg.author.id}`,
+          createdAt: Math.floor(msg.createdTimestamp / 1000),
+        });
         await channel.send(`✅ Correct! ${msg.author} wins ${rewardAmount} Volts!`);
         console.log(`🏆 ${msg.author.tag} won trivia #${triviaCountToday} (+${rewardAmount} Volts)`);
       } catch (error) {

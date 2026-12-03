@@ -198,7 +198,13 @@
   <div id="myStatsLoading" class="admin-item">Loading your stats…</div>
   <div id="myStatsContent" style="display: none;">
     <div id="myStatsSummary" class="analytics-stat-grid"></div>
+    <section class="analytics-card progression-stats-card">
+      <h3>Solarian progression</h3>
+      <div id="myStatsProgression"></div>
+    </section>
     <div class="analytics-detail-grid">
+      <section class="analytics-card"><h3>XP sources</h3><div id="myStatsXpSources"></div></section>
+      <section class="analytics-card"><h3>Recent XP</h3><div id="myStatsXpRecent"></div></section>
       <section class="analytics-card"><h3>Earning sources</h3><div id="myStatsSources"></div></section>
       <section class="analytics-card"><h3>Quest participation</h3><div id="myStatsQuests"></div></section>
       <section class="analytics-card analytics-card-wide"><h3>Recent activity</h3><div id="myStatsRecent"></div></section>
@@ -268,6 +274,14 @@
   <!-- Leaderboard Section -->
   <div id="leaderboard" class="content" style="display: none;">
     <h2>🏆 Leaderboard</h2>
+    <label class="leaderboard-mode-label" for="leaderboardMode">Rank by
+      <select id="leaderboardMode">
+        <option value="volts">Volt wealth</option>
+        <option value="lifetime">Lifetime XP</option>
+        <option value="week">XP this week</option>
+        <option value="month">XP this month</option>
+      </select>
+    </label>
     <ul id="leaderboardList" class=""></ul>
     <p>Click on a user to see their profile.</p>
     <button class="back-button"><span class="btn-icon-content"><i class="fa-solid fa-house" aria-hidden="true"></i><span>Home</span></span></button>
@@ -408,6 +422,7 @@
     <div id="analyticsLoading" class="admin-item">Loading analytics…</div>
     <div id="analyticsContent" style="display: none;">
       <div id="analyticsSummary" class="analytics-stat-grid"></div>
+      <section class="analytics-card progression-stats-card"><h4>Member progression <small class="analytics-selected-period">selected period</small></h4><div id="analyticsProgression"></div></section>
       <div class="analytics-chart-grid">
         <section class="analytics-card"><h4>Period insights</h4><div id="analyticsInsights" class="analytics-insight-grid"></div></section>
         <section class="analytics-card"><h4>Reward sources <small class="analytics-selected-period">selected period</small></h4><div class="analytics-chart-wrap"><canvas id="analyticsSourceChart"></canvas></div></section>
@@ -785,6 +800,7 @@
       <h2 id="userProfileTitle">User Profile</h2>
       <div id="userProfileTag" class="profile-tag muted"></div>
     </div>
+    <div id="userProfileProgression" class="profile-progression" hidden></div>
   </div>
   <div class="user-profile-details">
     <div class="user-profile-detail-card">

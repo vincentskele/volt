@@ -4,7 +4,8 @@
   "main": "index.js",
   "scripts": {
     "start": "concurrently \"node bot.js\" \"node website/server.js\"",
-    "test": "node --test"
+    "test": "node --test",
+    "xp:backfill": "node scripts/backfill-xp.js"
   },
   "keywords": [],
   "author": "",

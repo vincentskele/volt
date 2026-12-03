@@ -2154,6 +2154,74 @@ code {
   margin-top: 4px;
 }
 
+.profile-progression,
+.progression-stats-card {
+  width: min(520px, 100%);
+  padding: 12px;
+  border: 2px solid var(--accent);
+  border-radius: 8px;
+  background: var(--bg-dark);
+  box-sizing: border-box;
+}
+
+.progression-stats-card {
+  width: 100%;
+  margin: 12px 0;
+}
+
+.progression-heading,
+.progression-meta,
+.progression-consistency {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 0.7rem;
+}
+
+.xp-progress {
+  height: 12px;
+  margin: 9px 0;
+  overflow: hidden;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.xp-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #f59e0b, #fde047);
+  box-shadow: 0 0 10px rgba(253, 224, 71, 0.55);
+}
+
+.progression-meta,
+.progression-consistency {
+  color: var(--text-secondary);
+  font-size: 0.62rem;
+}
+
+.progression-consistency {
+  margin-top: 8px;
+}
+
+.leaderboard-mode-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  color: var(--text-secondary);
+}
+
+.leaderboard-mode-label select {
+  padding: 7px 9px;
+  border: 1px solid var(--accent);
+  border-radius: 5px;
+  color: var(--text-primary);
+  background: var(--bg-dark);
+}
+
 .user-profile-details {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));

@@ -3,17 +3,38 @@
 // Require & Connect to SQLite
 // =========================================================================
 const SQLite = require('sqlite3').verbose();
+const path = require('path');
 const { initializeAnalytics, recordAnalyticsEvent, recordRaffleCompletion } = require('./analytics');
-const db = new SQLite.Database('./points.db', (err) => {
+const progression = require('./progression');
+const databasePath = process.env.VOLT_DB_PATH || path.join(__dirname, 'points.db');
+let resolveDatabaseReady;
+let rejectDatabaseReady;
+const databaseReady = new Promise((resolve, reject) => {
+  resolveDatabaseReady = resolve;
+  rejectDatabaseReady = reject;
+});
+const db = new SQLite.Database(databasePath, (err) => {
   if (err) {
     console.error('Database connection error:', err);
+    rejectDatabaseReady(err);
   } else {
     console.debug('Connected to SQLite database.');
     initializeDatabase(); // Automatically initialize DB on connection
+    db.run('SELECT 1', (readyError) => readyError ? rejectDatabaseReady(readyError) : resolveDatabaseReady());
   }
 });
 // Queue analytics tables immediately so early bot events cannot race initialization.
 initializeAnalytics(db);
+const progressionReady = progression.initializeProgression(db);
+
+function insertXpEventsInCurrentTransaction(events, callback) {
+  let index = 0;
+  const next = (error) => {
+    if (error || index >= events.length) return callback(error || null);
+    progression.insertXPEvent(db, events[index++], next);
+  };
+  next();
+}
 
 // =========================================================================
 // Database Initialization
@@ -555,6 +576,7 @@ db.run(`
 // =========================================================================
 
 async function initUserEconomy(userID) {
+  await databaseReady;
   return new Promise((resolve, reject) => {
     db.run(
       `INSERT OR IGNORE INTO economy (userID, wallet, bank) VALUES (?, 0, 0)`,
@@ -649,7 +671,18 @@ async function updateWallet(userID, amount, analytics = {}) {
               quantity: analytics.quantity,
               uniqueKey: analytics.uniqueKey,
               metadata: analytics.metadata,
+              createdAt: analytics.createdAt,
+              counterpartyId: analytics.counterpartyId,
             });
+            if (amount > 0 && analytics.uniqueKey && progression.isGenericVoltSource(analytics.source)) {
+              void progression.awardGenericVoltXP(db, {
+                userId: userID,
+                volts: amount,
+                source: analytics.source,
+                idempotencyKey: analytics.uniqueKey,
+                activityAt: analytics.createdAt,
+              }).catch((xpError) => console.error('Failed to record eligible Volt XP:', xpError));
+            }
           }
           resolve(result);
         }
@@ -795,6 +828,7 @@ async function awardDaoCallAttendance({
   minutesAttended,
   rewardAmount,
 }) {
+  await progressionReady;
   await initUserEconomy(userID);
 
   return new Promise((resolve, reject) => {
@@ -826,15 +860,28 @@ async function awardDaoCallAttendance({
                 if (walletError || this.changes !== 1) {
                   return rollback(walletError || new Error('Failed to update DAO call reward balance.'));
                 }
-                db.run('COMMIT', (commitError) => {
-                  if (commitError) return reject(commitError);
-                  void recordAnalyticsEvent(db, {
-                    uniqueKey: `dao-call:${userID}:${meetingStartedAt}`,
-                    eventType: 'earned', userId: userID, amount: rewardAmount,
-                    source: 'dao_call', createdAt: rewardedAt,
-                    metadata: { minutesAttended, meetingStartedAt },
+                progression.insertXPEvent(db, {
+                  userId: userID,
+                  amount: progression.XP_CONFIG.rewards.daoCall,
+                  source: 'dao_call',
+                  idempotencyKey: `dao-call:${userID}:${meetingStartedAt}`,
+                  activityAt: meetingStartedAt,
+                  qualifiesActiveDay: true,
+                  referenceType: 'dao_call_attendance',
+                  referenceId: `${userID}:${meetingStartedAt}`,
+                  metadata: { minutesAttended, meetingStartedAt },
+                }, (xpError) => {
+                  if (xpError) return rollback(xpError);
+                  db.run('COMMIT', (commitError) => {
+                    if (commitError) return reject(commitError);
+                    void recordAnalyticsEvent(db, {
+                      uniqueKey: `dao-call:${userID}:${meetingStartedAt}`,
+                      eventType: 'earned', userId: userID, amount: rewardAmount,
+                      source: 'dao_call', createdAt: rewardedAt,
+                      metadata: { minutesAttended, meetingStartedAt },
+                    });
+                    resolve({ awarded: true });
                   });
-                  resolve({ awarded: true });
                 });
               }
             );
@@ -1285,62 +1332,53 @@ function getJobList() {
 /**
  * Completes a job for a user and adds a reward to their wallet.
  */
-function completeJob(userID, reward) {
+async function completeJob(userID, reward) {
+  await progressionReady;
+  await initUserEconomy(userID);
   return new Promise((resolve, reject) => {
     db.serialize(() => {
-      db.get(
-        `SELECT jobID FROM job_assignees WHERE userID = ?`,
-        [userID],
-        (err, row) => {
-          if (err) {
-            return reject('Database error while checking job assignment');
-          }
-          const finishJob = () => {
-            db.run(`DELETE FROM job_assignees WHERE userID = ?`, [userID], (err2) => {
-              if (err2) {
-                return reject('Failed to remove job assignment');
-              }
-              db.run(
-                `UPDATE economy SET wallet = wallet + ? WHERE userID = ?`,
-                [reward, userID],
-                function (err3) {
-                  if (err3) {
-                    return reject('Failed to add reward');
-                  }
-                  if (this.changes) {
-                    void recordAnalyticsEvent(db, {
-                      eventType: 'earned', userId: userID, amount: reward,
-                      source: 'assigned_quest',
-                    });
-                  }
-                  resolve({ success: true });
-                }
-              );
-            });
-          };
-
-          if (row) {
-            return finishJob();
-          }
-
-          db.get(
-            `SELECT submission_id FROM job_submissions
-             WHERE userID = ? AND status = 'pending'
-             ORDER BY created_at DESC
-             LIMIT 1`,
-            [userID],
-            (pendingErr, pendingSubmission) => {
-              if (pendingErr) {
-                return reject('Database error while checking pending job submission');
-              }
-              if (!pendingSubmission) {
-                return resolve({ success: false, message: 'No active job found.' });
-              }
-              finishJob();
+      db.run('BEGIN IMMEDIATE TRANSACTION', (beginError) => {
+        if (beginError) return reject(beginError);
+        const rollback = (error) => db.run('ROLLBACK', () => reject(error));
+        db.get(
+          `SELECT rowid AS assignmentRowId, jobID FROM job_assignees WHERE userID = ? LIMIT 1`,
+          [userID],
+          (selectError, assignment) => {
+            if (selectError) return rollback(selectError);
+            if (!assignment) {
+              return db.run('ROLLBACK', () => resolve({ success: false, message: 'No active job found.' }));
             }
-          );
-        }
-      );
+            const completedAt = Math.floor(Date.now() / 1000);
+            db.run(`DELETE FROM job_assignees WHERE rowid = ?`, [assignment.assignmentRowId], function onDelete(deleteError) {
+              if (deleteError || this.changes !== 1) return rollback(deleteError || new Error('Assignment was already completed.'));
+              progression.insertXPEvent(db, {
+                userId: userID,
+                amount: progression.XP_CONFIG.rewards.quest,
+                source: 'assigned_quest',
+                idempotencyKey: `assigned-quest:${userID}:${assignment.jobID}:${assignment.assignmentRowId}:${completedAt}`,
+                activityAt: completedAt,
+                qualifiesActiveDay: true,
+                referenceType: 'job_assignment',
+                referenceId: assignment.jobID,
+              }, (xpError) => {
+                if (xpError) return rollback(xpError);
+                db.run(`UPDATE economy SET wallet = wallet + ? WHERE userID = ?`, [reward, userID], function onWallet(walletError) {
+                  if (walletError || this.changes !== 1) return rollback(walletError || new Error('Failed to add reward.'));
+                  db.run('COMMIT', (commitError) => {
+                    if (commitError) return reject(commitError);
+                    void recordAnalyticsEvent(db, {
+                      uniqueKey: `assigned-quest:${userID}:${assignment.jobID}:${assignment.assignmentRowId}:${completedAt}`,
+                      eventType: 'earned', userId: userID, amount: reward,
+                      source: 'assigned_quest', createdAt: completedAt,
+                    });
+                    resolve({ success: true });
+                  });
+                });
+              });
+            });
+          }
+        );
+      });
     });
   });
 }
@@ -1482,7 +1520,9 @@ function getPendingQuestUsers() {
 /**
  * Marks a set of pending submissions complete and applies the same reward to each one.
  */
-function completePendingJobSubmissions(userID, submissionIDs, rewardPerSubmission) {
+async function completePendingJobSubmissions(userID, submissionIDs, rewardPerSubmission) {
+  await databaseReady;
+  await progressionReady;
   return new Promise((resolve, reject) => {
     const ids = [...new Set((submissionIDs || []).map((id) => Number(id)).filter(Number.isInteger))];
     const rewardAmount = Number(rewardPerSubmission);
@@ -1498,9 +1538,9 @@ function completePendingJobSubmissions(userID, submissionIDs, rewardPerSubmissio
     const completedAt = Math.floor(Date.now() / 1000);
 
     db.serialize(() => {
-      db.run('BEGIN TRANSACTION');
-
-      db.run(
+      db.run('BEGIN IMMEDIATE TRANSACTION', (beginError) => {
+        if (beginError) return reject(beginError);
+        db.run(
         `UPDATE job_submissions
          SET status = 'completed',
              reward_amount = ?,
@@ -1518,39 +1558,57 @@ function completePendingJobSubmissions(userID, submissionIDs, rewardPerSubmissio
           if (!completedCount) {
             return db.run('ROLLBACK', () => resolve({ success: false, completedCount: 0, totalReward: 0 }));
           }
+          if (completedCount !== ids.length) {
+            return db.run('ROLLBACK', () => resolve({ success: false, completedCount: 0, totalReward: 0 }));
+          }
 
-          db.run(
-            `UPDATE economy SET wallet = wallet + ? WHERE userID = ?`,
-            [rewardAmount * completedCount, userID],
-            function (walletErr) {
-              if (walletErr) {
-                return db.run('ROLLBACK', () => reject('Failed to add reward'));
-              }
-              if (this.changes === 0) {
-                return db.run('ROLLBACK', () => reject('User not found in economy table.'));
-              }
-
-              db.run('COMMIT', (commitErr) => {
-                if (commitErr) {
-                  return reject('Failed to commit submission completion.');
+          const xpEvents = ids.map((submissionId) => ({
+            userId: userID,
+            amount: progression.XP_CONFIG.rewards.quest,
+            source: 'quest',
+            idempotencyKey: `quest:${submissionId}`,
+            activityAt: completedAt,
+            qualifiesActiveDay: true,
+            referenceType: 'job_submission',
+            referenceId: submissionId,
+            metadata: { submissionId },
+          }));
+          insertXpEventsInCurrentTransaction(xpEvents, (xpError) => {
+            if (xpError) return db.run('ROLLBACK', () => reject(xpError));
+            db.run(
+              `UPDATE economy SET wallet = wallet + ? WHERE userID = ?`,
+              [rewardAmount * completedCount, userID],
+              function (walletErr) {
+                if (walletErr) {
+                  return db.run('ROLLBACK', () => reject('Failed to add reward'));
                 }
-                ids.forEach((submissionId) => void recordAnalyticsEvent(db, {
-                  uniqueKey: `quest:${submissionId}`,
-                  eventType: 'earned', userId: userID, amount: rewardAmount,
-                  source: 'quest', createdAt: completedAt,
-                  metadata: { submissionId },
-                }));
-                resolve({
-                  success: true,
-                  completedCount,
-                  rewardPerSubmission: rewardAmount,
-                  totalReward: rewardAmount * completedCount,
+                if (this.changes === 0) {
+                  return db.run('ROLLBACK', () => reject('User not found in economy table.'));
+                }
+
+                db.run('COMMIT', (commitErr) => {
+                  if (commitErr) {
+                    return reject('Failed to commit submission completion.');
+                  }
+                  ids.forEach((submissionId) => void recordAnalyticsEvent(db, {
+                    uniqueKey: `quest:${submissionId}`,
+                    eventType: 'earned', userId: userID, amount: rewardAmount,
+                    source: 'quest', createdAt: completedAt,
+                    metadata: { submissionId },
+                  }));
+                  resolve({
+                    success: true,
+                    completedCount,
+                    rewardPerSubmission: rewardAmount,
+                    totalReward: rewardAmount * completedCount,
+                  });
                 });
-              });
-            }
-          );
+              }
+            );
+          });
         }
-      );
+        );
+      });
     });
   });
 }
@@ -1655,6 +1713,7 @@ async function getPendingXQuestUsers() {
 }
 
 async function completePendingXQuestSubmissions(userID, totalReward, completedBy) {
+  await progressionReady;
   await ensureXQuestSchema();
   return new Promise((resolve, reject) => {
     const rewardAmount = Number(totalReward);
@@ -1704,10 +1763,25 @@ async function completePendingXQuestSubmissions(userID, totalReward, completedBy
                   return db.run('ROLLBACK', () => reject(new Error('Failed to complete all pending X quests.')));
                 }
 
-                db.run(
-                  `INSERT OR IGNORE INTO economy (userID, wallet, bank) VALUES (?, 0, 0)`,
-                  [userID],
-                  (insertErr) => {
+                const completedAt = Math.floor(Date.now() / 1000);
+                const xpEvents = rewards.map((entry) => ({
+                  userId: userID,
+                  amount: progression.XP_CONFIG.rewards.xQuest,
+                  source: 'x_quest',
+                  idempotencyKey: `x-quest:${entry.id}`,
+                  activityAt: completedAt,
+                  qualifiesActiveDay: true,
+                  referenceType: 'x_quest_submission',
+                  referenceId: entry.id,
+                  administratorId: completedBy || null,
+                  metadata: { submissionId: entry.id, completedBy },
+                }));
+                insertXpEventsInCurrentTransaction(xpEvents, (xpError) => {
+                  if (xpError) return db.run('ROLLBACK', () => reject(xpError));
+                  db.run(
+                    `INSERT OR IGNORE INTO economy (userID, wallet, bank) VALUES (?, 0, 0)`,
+                    [userID],
+                    (insertErr) => {
                     if (insertErr) {
                       return db.run('ROLLBACK', () => reject(new Error('Failed to initialize user economy.')));
                     }
@@ -1723,7 +1797,8 @@ async function completePendingXQuestSubmissions(userID, totalReward, completedBy
                           rewards.forEach((entry) => void recordAnalyticsEvent(db, {
                             uniqueKey: `x-quest:${entry.id}`,
                             eventType: 'earned', userId: userID, amount: entry.reward,
-                            source: 'x_quest', metadata: { submissionId: entry.id, completedBy },
+                            source: 'x_quest', createdAt: completedAt,
+                            metadata: { submissionId: entry.id, completedBy },
                           }));
                           return resolve({
                             success: true,
@@ -1733,8 +1808,9 @@ async function completePendingXQuestSubmissions(userID, totalReward, completedBy
                         });
                       }
                     );
-                  }
-                );
+                    }
+                  );
+                });
               }
             );
           }
@@ -3893,8 +3969,16 @@ function getInventoryByItemID(itemID) {
 module.exports = {
   // Raw SQLite instance (if needed)
   db,
+  databaseReady,
   trackAnalyticsEvent: (event) => recordAnalyticsEvent(db, event),
   saveRaffleCompletion: (raffle, results) => recordRaffleCompletion(db, raffle, results),
+  progressionConfig: progression.XP_CONFIG,
+  awardXP: (event) => progression.awardXP(db, event),
+  awardCappedXP: (event, limit) => progression.awardCappedXP(db, event, limit),
+  awardManualXP: (event) => progression.awardManualXP(db, event),
+  getMemberProgression: (userID, now) => progression.getMemberProgression(db, userID, now),
+  getProgressionLeaderboard: (mode, limit, offset, now) => progression.getProgressionLeaderboard(db, mode, limit, offset, now),
+  getAdminProgressionAnalytics: (since, until) => progression.getAdminProgressionAnalytics(db, since, until),
 
   // Admin / Economy
   addAdmin,

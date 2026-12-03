@@ -892,45 +892,45 @@ async function fetchDiscordUserInfo(userId) {
  */
 app.get('/api/leaderboard', async (req, res) => {
   try {
-    // Query database for top 10 users by total balance
-    db.all(
-      `SELECT userID, wallet, bank, (wallet + bank) AS totalBalance
-       FROM economy
-       ORDER BY totalBalance DESC
-       LIMIT 10`,
-      [],
-      async (err, rows) => {
-        if (err) {
-          console.error('Error fetching leaderboard:', err);
-          return res.status(500).json({ error: 'Failed to fetch leaderboard' });
-        }
-
-        try {
-          // Resolve Discord tags for each user
-          const withTags = await Promise.all(
-            rows.map(async (row) => {
-              const userTag = await resolveUsername(row.userID);
-              return {
-                userID: row.userID, // Include userID for link generation
-                userTag,
-                wallet: row.wallet,
-                bank: row.bank,
-                totalBalance: row.totalBalance,
-              };
-            })
-          );
-
-          // Send leaderboard data as response
-          res.json(withTags);
-        } catch (tagError) {
-          console.error('Error resolving usernames:', tagError);
-          res.status(500).json({ error: 'Failed to resolve usernames' });
-        }
-      }
-    );
+    const requestedMode = String(req.query.mode || 'volts').toLowerCase();
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 10));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    if (requestedMode === 'volts') {
+      const rows = await dbAll(
+        `SELECT userID, COALESCE(wallet, 0) AS wallet, COALESCE(bank, 0) AS bank,
+                COALESCE(wallet, 0) + COALESCE(bank, 0) AS totalBalance
+         FROM economy ORDER BY totalBalance DESC LIMIT ? OFFSET ?`,
+        [limit, offset]
+      );
+      const withTags = await Promise.all(rows.map(async (row) => {
+        const [userTag, xp] = await Promise.all([
+          resolveUsername(row.userID),
+          dbHelpers.getMemberProgression(row.userID),
+        ]);
+        return { ...row, userTag, level: xp.level, title: xp.title, lifetimeXP: xp.lifetimeXP };
+      }));
+      return res.json(withTags);
+    }
+    const mode = ({ xp: 'lifetime', lifetime: 'lifetime', week: 'week', month: 'month' })[requestedMode];
+    if (!mode) return res.status(400).json({ error: 'Invalid leaderboard mode.' });
+    const rows = await dbHelpers.getProgressionLeaderboard(mode, limit, offset);
+    const withTags = await Promise.all(rows.map(async (row) => ({
+      ...row,
+      userTag: row.username || await resolveUsername(row.userID),
+    })));
+    return res.json(withTags);
   } catch (err) {
     console.error('Error in /api/leaderboard route:', err);
     res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.get('/api/progression/:userId', authenticateToken, async (req, res) => {
+  try {
+    return res.json(await dbHelpers.getMemberProgression(req.params.userId));
+  } catch (error) {
+    console.error('Error loading member progression:', error);
+    return res.status(500).json({ message: 'Failed to load member progression.' });
   }
 });
 
@@ -970,6 +970,30 @@ app.get('/api/admin/check', authenticateToken, async (req, res) => {
   } catch (err) {
     console.error('Error in /api/admin/check:', err);
     return res.status(500).json({ message: 'Failed to check admin.' });
+  }
+});
+
+app.post('/api/admin/xp-adjustments', authenticateToken, requireAdmin, async (req, res) => {
+  const userId = String(req.body?.userId || '').trim();
+  const amount = Number(req.body?.amount);
+  const reason = String(req.body?.reason || '').trim();
+  const requestId = String(req.get('Idempotency-Key') || req.body?.requestId || '').trim();
+  if (!/^\d{17,20}$/.test(userId)) return res.status(400).json({ message: 'A valid Discord user ID is required.' });
+  if (!Number.isInteger(amount) || amount === 0) return res.status(400).json({ message: 'XP must be a non-zero whole number.' });
+  if (!reason) return res.status(400).json({ message: 'A reason is required.' });
+  if (!requestId || requestId.length > 200) return res.status(400).json({ message: 'A valid Idempotency-Key is required.' });
+  try {
+    const result = await dbHelpers.awardManualXP({
+      userId,
+      amount,
+      reason,
+      administratorId: String(req.user.userId),
+      requestId,
+    });
+    const member = await dbHelpers.getMemberProgression(userId);
+    return res.status(result.awarded ? 201 : 200).json({ ...result, progression: member });
+  } catch (error) {
+    return res.status(400).json({ message: error.message || 'Failed to adjust XP.' });
   }
 });
 
@@ -1111,6 +1135,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
     const nativeEarned = Number(native.questEarned) + Number(native.xQuestEarned) + Number(native.callEarned);
     const collectionStartedAt = Number(meta?.value || now);
     const namedActivity = await resolveAnalyticsNames(topMembers, recent);
+    const progressionAnalytics = await dbHelpers.getAdminProgressionAnalytics(since, until);
     return res.json({
       range,
       period: { from: period.from || null, to: period.to || null, since, until },
@@ -1162,6 +1187,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
       trends: trendRows.map((row) => ({ day: row.day, earned: Number(row.earned), spent: Number(row.spent) })),
       topMembers: namedActivity.topMembers.map((row) => ({ ...row, actions: Number(row.actions), volts: Number(row.volts) })),
       recent: namedActivity.recent.map((row) => ({ ...row, amount: Number(row.amount || 0), createdAt: Number(row.createdAt) })),
+      progression: progressionAnalytics,
     });
   } catch (error) {
     console.error('Error loading admin analytics:', error);
@@ -1549,6 +1575,7 @@ app.get('/api/analytics/me', authenticateToken, async (req, res) => {
       ? Math.max(1, ((currentDate.getUTCFullYear() - firstCompletedDate.getUTCFullYear()) * 12)
         + currentDate.getUTCMonth() - firstCompletedDate.getUTCMonth() + 1)
       : 1;
+    const progressionStats = await dbHelpers.getMemberProgression(userId, now);
 
     return res.json({
       generatedAt: now,
@@ -1576,6 +1603,7 @@ app.get('/api/analytics/me', authenticateToken, async (req, res) => {
       rewardSources: rewardSources.map((row) => ({ source: row.source, amount: Number(row.amount) })),
       redemptionItems: redemptionItems.map((row) => ({ name: row.name, quantity: Number(row.quantity) })),
       recent: recent.map((row) => ({ ...row, amount: Number(row.amount || 0), createdAt: Number(row.createdAt) })),
+      progression: progressionStats,
     });
   } catch (error) {
     console.error('Error loading personal analytics:', error);

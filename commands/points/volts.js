@@ -13,8 +13,12 @@ module.exports = {
         .setRequired(false)),
 
   // Slash command execution
-  async execute(interaction) {
-    await handleBalanceCommand(interaction, true);
+  async execute(interactionOrMode, message, args) {
+    if (interactionOrMode === 'prefix') {
+      const targetUser = message.mentions.users.first() || message.author;
+      return handleBalanceCommand(message, false, targetUser, args);
+    }
+    await handleBalanceCommand(interactionOrMode, true);
   },
 
   // Prefix command execution
@@ -41,14 +45,19 @@ async function handleBalanceCommand(ctx, isSlash, targetUser = null) {
     }
 
     // Fetch balances from the database
-    const { wallet, bank } = await db.getBalances(user.id);
+    const [{ wallet, bank }, progression] = await Promise.all([
+      db.getBalances(user.id),
+      db.getMemberProgression(user.id),
+    ]);
 
     // Format the response
     const response =
       `**${user.username}'s Battery levels**\n` +
       `Solarian: ${formatCurrency(wallet)}\n` +
       `Battery bank: ${formatCurrency(bank)}\n` +
-      `Total: ${formatCurrency(wallet + bank)}`;
+      `Total: ${formatCurrency(wallet + bank)}\n` +
+      `Level ${progression.level} · ${progression.title} · ${progression.lifetimeXP.toLocaleString()} XP ` +
+      `(${progression.xpRemaining.toLocaleString()} to next level)`;
 
     // Send the response
     if (isSlash) {
