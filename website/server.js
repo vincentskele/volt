@@ -17,6 +17,7 @@ const {
 } = require('../commands/giveaway/title-giveaway');
 const { initializeAnalytics } = require('../analytics');
 const { registerDirectMessages } = require('./direct-messages');
+const { sendChatPage, ensureChatColumn } = require('./chat-pagination');
 const { resolveAnalyticsRange } = require('../analytics-range');
 const {
   DEFAULT_TIME_ZONE,
@@ -324,7 +325,7 @@ db.run(
 );
 
 // ✅ Simple Chat Messages table
-db.run(
+const chatSchemaReady = new Promise((resolve) => db.exec(
   `CREATE TABLE IF NOT EXISTS chat_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     userID TEXT NOT NULL,
@@ -332,12 +333,43 @@ db.run(
     message TEXT NOT NULL,
     is_admin INTEGER DEFAULT 0,
     created_at INTEGER DEFAULT (strftime('%s', 'now'))
-  )`,
+  );
+  CREATE TABLE IF NOT EXISTS chat_message_removals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS chat_rooms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    deleted_at INTEGER
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS active_chat_room_name
+    ON chat_rooms (name COLLATE NOCASE) WHERE deleted_at IS NULL;`,
   (err) => {
     if (err) console.error('❌ Error creating chat_messages table:', err);
     else console.log('✅ Chat messages table is ready.');
+    resolve(!err);
   }
-);
+)).then(async (ready) => {
+  if (!ready) return false;
+  await ensureChatColumn(db, 'chat_messages', 'room_id', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureChatColumn(db, 'chat_messages', 'reply_to', 'INTEGER');
+  await ensureChatColumn(db, 'chat_message_removals', 'room_id', 'INTEGER NOT NULL DEFAULT 0');
+  const exec = require('node:util').promisify(db.exec).bind(db);
+  await exec(`
+    CREATE INDEX IF NOT EXISTS chat_messages_by_room ON chat_messages (room_id, id);
+    CREATE INDEX IF NOT EXISTS chat_removals_by_room ON chat_message_removals (room_id, id);
+    CREATE TRIGGER IF NOT EXISTS record_chat_room_message_removal AFTER DELETE ON chat_messages
+    BEGIN
+      INSERT INTO chat_message_removals (message_id, room_id) VALUES (OLD.id, OLD.room_id);
+    END;
+    DROP TRIGGER IF EXISTS record_chat_message_removal;
+  `);
+  return true;
+}).catch((error) => {
+  console.error('Failed to initialize chat rooms:', error);
+  return false;
+});
 
 // ✅ Chat presence table
 db.run(
@@ -2189,18 +2221,86 @@ app.get('/api/quest-status', authenticateToken, async (req, res) => {
  * GET /api/chat/messages
  * Returns recent chat messages (authenticated).
  */
-app.get('/api/chat/messages', authenticateToken, async (req, res) => {
-  const limit = Math.min(Number(req.query.limit) || 50, 200);
+async function requireChatRoom(req, res, next) {
+  const room = req.query.room ?? '0';
+  if (typeof room !== 'string' || !/^\d+$/.test(room) || !Number.isSafeInteger(Number(room))) {
+    return res.status(400).json({ message: 'Invalid chat room.' });
+  }
   try {
-    const rows = await dbAll(
-      `SELECT id, userID, username, message, is_admin, created_at
-       FROM chat_messages
-       ORDER BY id DESC
-       LIMIT ?`,
-      [limit]
-    );
-    const ordered = (rows || []).reverse();
-    return res.json(ordered);
+    if (!(await chatSchemaReady)) return res.status(503).json({ message: 'Chat is unavailable.' });
+    req.chatRoom = Number(room);
+    if (req.chatRoom && !(await dbGet('SELECT id FROM chat_rooms WHERE id = ? AND deleted_at IS NULL', [req.chatRoom]))) {
+      return res.status(404).json({ message: 'This chat room is no longer available.' });
+    }
+    return next();
+  } catch (error) {
+    console.error('Failed to load chat room:', error);
+    return res.status(500).json({ message: 'Could not load this chat room.' });
+  }
+}
+
+app.get('/api/chat/rooms', authenticateToken, async (req, res) => {
+  try {
+    if (!(await chatSchemaReady)) return res.status(503).json({ message: 'Chat is unavailable.' });
+    res.set('Cache-Control', 'no-store');
+    const rooms = await dbAll('SELECT id, name FROM chat_rooms WHERE deleted_at IS NULL ORDER BY name COLLATE NOCASE');
+    return res.json([{ id: 0, name: 'Robo Lounge' }, ...rooms]);
+  } catch (error) {
+    return res.status(500).json({ message: 'Could not load chat rooms.' });
+  }
+});
+
+app.post('/api/chat/rooms', authenticatePrivateChat, requireAdmin, async (req, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim().replace(/\s+/g, ' ') : '';
+  if (!name || name.length > 48 || /[\u0000-\u001f\u007f]/.test(name) || name.toLowerCase() === 'robo lounge') {
+    return res.status(400).json({ message: 'Choose a room name of up to 48 characters. Robo Lounge is reserved.' });
+  }
+  try {
+    if (!(await chatSchemaReady)) return res.status(503).json({ message: 'Chat is unavailable.' });
+    const result = await dbRunWithChanges('INSERT INTO chat_rooms (name) VALUES (?)', [name]);
+    return res.status(201).json({ id: result.lastID, name });
+  } catch (error) {
+    if (error.code === 'SQLITE_CONSTRAINT') return res.status(409).json({ message: 'That room name is already in use.' });
+    console.error('Failed to create chat room:', error);
+    return res.status(500).json({ message: 'Could not create the room.' });
+  }
+});
+
+app.delete('/api/chat/rooms/:id', authenticatePrivateChat, requireAdmin, async (req, res) => {
+  const room = Number(req.params.id);
+  if (!/^\d+$/.test(req.params.id) || !Number.isSafeInteger(room) || room < 1) {
+    return res.status(400).json({ message: 'Choose a room other than Robo Lounge.' });
+  }
+  try {
+    if (!(await chatSchemaReady)) return res.status(503).json({ message: 'Chat is unavailable.' });
+    const result = await dbRunWithChanges(
+      "UPDATE chat_rooms SET deleted_at = strftime('%s', 'now') WHERE id = ? AND deleted_at IS NULL", [room]);
+    return result.changes ? res.json({ success: true }) : res.status(404).json({ message: 'Room unavailable.' });
+  } catch (error) {
+    console.error('Failed to delete chat room:', error);
+    return res.status(500).json({ message: 'Could not delete the room.' });
+  }
+});
+
+app.get('/api/chat/messages', authenticateToken, requireChatRoom, async (req, res) => {
+  const requestedLimit = Number(req.query.limit);
+  const limit = Number.isInteger(requestedLimit) && requestedLimit > 0 ? Math.min(requestedLimit, 200) : 50;
+  try {
+    return await sendChatPage(req, res, {
+      dbGet, dbAll, legacyLimit: limit,
+      messages: (filter, direction, params) => dbAll(`
+        SELECT m.id, m.userID, m.username, m.message, m.is_admin, m.created_at, m.reply_to AS replyTo,
+               substr(p.message, 1, 120) AS replyMessage, p.username AS replyAuthor
+        FROM chat_messages m LEFT JOIN chat_messages p ON p.id = m.reply_to AND p.room_id = m.room_id
+        WHERE m.room_id = ? ${filter}
+        ORDER BY m.id ${direction} LIMIT ?
+      `, [req.chatRoom, ...params]),
+      changes: {
+        latest: 'SELECT COALESCE(MAX(id), 0) AS id FROM chat_message_removals WHERE room_id = ?',
+        sql: 'SELECT id, message_id AS messageId, 1 AS removed FROM chat_message_removals WHERE room_id = ? AND id > ? ORDER BY id LIMIT ?',
+        params: [req.chatRoom],
+      },
+    });
   } catch (err) {
     console.error('Error in /api/chat/messages:', err);
     return res.status(500).json({ message: 'Failed to load chat.' });
@@ -2211,10 +2311,14 @@ app.get('/api/chat/messages', authenticateToken, async (req, res) => {
  * POST /api/chat/messages
  * Creates a chat message (authenticated).
  */
-app.post('/api/chat/messages', authenticateToken, async (req, res) => {
+app.post('/api/chat/messages', authenticateToken, requireChatRoom, async (req, res) => {
   const userId = req.user?.userId;
   const username = req.user?.username || 'Unknown';
-  const message = String(req.body?.message || '').trim();
+  const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+  const replyTo = req.body?.replyTo ?? null;
+  if (replyTo !== null && (!Number.isSafeInteger(replyTo) || replyTo < 1)) {
+    return res.status(400).json({ message: 'Invalid reply target.' });
+  }
 
   if (!userId) return res.status(401).json({ message: 'User not authenticated.' });
   if (!message) return res.status(400).json({ message: 'Message is required.' });
@@ -2222,10 +2326,14 @@ app.post('/api/chat/messages', authenticateToken, async (req, res) => {
 
   try {
     const admin = await isAdmin(userId);
-    await dbRun(
-      `INSERT INTO chat_messages (userID, username, message, is_admin) VALUES (?, ?, ?, ?)`,
-      [userId, username, message, admin ? 1 : 0]
-    );
+    const room = req.chatRoom;
+    const result = await dbRunWithChanges(`
+      INSERT INTO chat_messages (userID, username, message, is_admin, room_id, reply_to)
+      SELECT ?, ?, ?, ?, ?, ?
+      WHERE (? = 0 OR EXISTS (SELECT 1 FROM chat_rooms WHERE id = ? AND deleted_at IS NULL))
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM chat_messages WHERE id = ? AND room_id = ?))
+    `, [userId, username, message, admin ? 1 : 0, room, replyTo, room, room, replyTo, replyTo, room]);
+    if (!result.changes) return res.status(404).json({ message: 'The room or message you are replying to is unavailable.' });
     return res.json({ success: true });
   } catch (err) {
     console.error('Error in /api/chat/messages:', err);
@@ -2239,6 +2347,7 @@ app.delete('/api/chat/messages/:id', authenticatePrivateChat, requireAdmin, asyn
     return res.status(400).json({ message: 'Invalid message ID.' });
   }
   try {
+    if (!(await chatSchemaReady)) return res.status(503).json({ message: 'Chat is unavailable.' });
     const result = await dbRunWithChanges('DELETE FROM chat_messages WHERE id = ?', [Number(id)]);
     if (!result.changes) return res.status(404).json({ message: 'Message has already been removed.' });
     return res.json({ success: true });

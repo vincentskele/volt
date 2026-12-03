@@ -493,13 +493,33 @@
   </div>
   <div class="chat-layout">
     <div class="chat-main">
+      <details id="chatSearch" class="chat-search">
+        <summary>Search messages</summary>
+        <form id="chatSearchForm">
+          <label class="sr-only" for="chatSearchInput">Search this conversation</label>
+          <input id="chatSearchInput" type="search" maxlength="200" placeholder="Search this conversation" required>
+          <button class="chat-message-action" type="submit">Search</button>
+        </form>
+        <p id="chatSearchStatus" role="status"></p>
+        <ul id="chatSearchResults" class="chat-list"></ul>
+        <button id="chatSearchMore" class="chat-message-action" type="button" hidden>More results</button>
+      </details>
       <div class="chat-transcript">
-        <div id="chatMessages" class="chat-messages" role="log" aria-live="polite" aria-label="Chat messages">
-          <div class="chat-state">Loading transmission...</div>
+        <div id="chatMessages" class="chat-messages" tabindex="0" role="region" aria-label="Chat messages">
+          <div class="chat-history">
+            <button id="chatLoadEarlier" class="chat-message-action" type="button" hidden>Load earlier messages</button>
+            <span id="chatHistoryStatus" role="status"></span>
+          </div>
+          <div id="chatEmptyState" class="chat-state">Loading messages…</div>
+          <div id="chatRows"></div>
         </div>
         <button id="chatNewMessages" class="chat-new-messages" type="button" hidden>New messages</button>
       </div>
       <form id="chatForm" class="chat-composer">
+        <div id="chatReplyDraft" class="chat-reply" hidden>
+          <span id="chatReplyDraftText"></span>
+          <button id="chatCancelReply" class="chat-message-action" type="button">Cancel reply</button>
+        </div>
         <label class="chat-composer-label" for="chatInput">Message</label>
         <div class="chat-input-row">
           <textarea id="chatInput" rows="1" placeholder="Type a message..." maxlength="500" aria-describedby="chatComposerHint chatCharacterCount"></textarea>
@@ -513,6 +533,16 @@
       <p id="chatActionStatus" class="chat-moderation-status" role="status"></p>
     </div>
     <aside class="chat-sidebar">
+      <div class="chat-inbox">
+        <h3>Chat rooms</h3>
+        <ul id="chatRoomList" class="chat-list chat-conversation-list"></ul>
+        <form id="chatRoomForm" hidden>
+          <label class="sr-only" for="chatRoomName">New room name</label>
+          <input id="chatRoomName" maxlength="48" placeholder="New room name" required>
+          <button class="chat-message-action" type="submit">Create room</button>
+        </form>
+        <p id="chatRoomStatus" role="status"></p>
+      </div>
       <div id="chatPresencePanel">
         <div class="chat-sidebar-heading">
           <h3>Online now</h3>
@@ -529,16 +559,16 @@
     </aside>
   </div>
   <button class="back-button"><span class="btn-icon-content"><i class="fa-solid fa-house" aria-hidden="true"></i><span>Home</span></span></button>
-  <dialog id="chatReportDialog" class="chat-report-dialog" aria-labelledby="chatReportTitle">
+  <dialog id="chatReportDialog" class="chat-report-dialog" aria-labelledby="chatReportTitle" aria-describedby="chatReportDisclosure">
     <form id="chatReportForm">
       <h3 id="chatReportTitle">Report message</h3>
-      <p>Volt admins will see this message, who sent it, and your reason for reporting it.</p>
+      <p id="chatReportDisclosure">Volt admins will receive your entire saved DM conversation with this member, including messages hidden by moderation, along with your reason for reporting.</p>
       <label for="chatReportReason">Reason (optional)</label>
       <textarea id="chatReportReason" rows="3" maxlength="500"></textarea>
       <p id="chatReportStatus" class="chat-moderation-status" role="status"></p>
       <div class="chat-report-actions">
         <button id="cancelChatReport" type="button">Cancel</button>
-        <button id="submitChatReport" type="submit">Send report</button>
+        <button id="submitChatReport" type="submit">Share conversation and report</button>
       </div>
     </form>
   </dialog>

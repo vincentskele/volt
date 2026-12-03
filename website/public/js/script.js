@@ -4017,12 +4017,33 @@ function startAdminPolling() {
 
 let chatPollingIntervalId = null;
 let chatPresenceIntervalId = null;
-let chatView = { recipientId: null, renderKey: null, loading: null };
+let chatView = { recipientId: null };
 const chatDrafts = new Map();
 const chatSending = new Set();
 let inboxLoading = false;
 let inboxRenderKey = null;
 const chatMessages = document.getElementById('chatMessages');
+const chatRows = document.getElementById('chatRows');
+const chatEmptyState = document.getElementById('chatEmptyState');
+const chatLoadEarlier = document.getElementById('chatLoadEarlier');
+const chatHistoryStatus = document.getElementById('chatHistoryStatus');
+const chatSearch = document.getElementById('chatSearch');
+const chatSearchForm = document.getElementById('chatSearchForm');
+const chatSearchInput = document.getElementById('chatSearchInput');
+const chatSearchStatus = document.getElementById('chatSearchStatus');
+const chatSearchResults = document.getElementById('chatSearchResults');
+const chatSearchMore = document.getElementById('chatSearchMore');
+const chatRoomList = document.getElementById('chatRoomList');
+const chatRoomForm = document.getElementById('chatRoomForm');
+const chatRoomName = document.getElementById('chatRoomName');
+const chatRoomStatus = document.getElementById('chatRoomStatus');
+const chatReplyDraft = document.getElementById('chatReplyDraft');
+const chatReplyDraftText = document.getElementById('chatReplyDraftText');
+let chatRooms = [];
+let chatRoomsLoading = false;
+let chatRoomsRevision = 0;
+let canManageChatRooms = false;
+let chatRoomRenderKey = null;
 const chatConversationList = document.getElementById('chatConversationList');
 const chatActionStatus = document.getElementById('chatActionStatus');
 const chatReportDialog = document.getElementById('chatReportDialog');
@@ -4038,7 +4059,7 @@ function syncChatComposer() {
   if (!chatInput) return;
   if (chatCharacterCount) chatCharacterCount.textContent = `${chatInput.value.length} / 500`;
   if (sendChatButton) {
-    sendChatButton.disabled = !chatInput.value.trim() || chatSending.has(chatView.recipientId);
+    sendChatButton.disabled = !chatInput.value.trim() || chatSending.has(chatView.key);
   }
   chatInput.style.height = 'auto';
   chatInput.style.height = `${Math.min(chatInput.scrollHeight + 2, 120)}px`;
@@ -4049,7 +4070,7 @@ chatForm?.addEventListener('submit', (event) => {
   sendChatMessage();
 });
 chatInput?.addEventListener('input', () => {
-  chatDrafts.set(chatView.recipientId, chatInput.value);
+  chatDrafts.set(chatView.key, chatInput.value);
   syncChatComposer();
 });
 chatInput?.addEventListener('keydown', (event) => {
@@ -4059,9 +4080,35 @@ chatInput?.addEventListener('keydown', (event) => {
   }
 });
 chatNewMessagesButton?.addEventListener('click', () => {
-  chatMessages.scrollTop = chatMessages.scrollHeight;
-  chatNewMessagesButton.hidden = true;
+  scrollChatToLatest(chatView);
+  chatMessages.focus({ preventScroll: true });
 });
+chatLoadEarlier?.addEventListener('click', () => loadEarlierChatMessages(chatView));
+chatSearchForm?.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const query = chatSearchInput.value.trim();
+  if (!query) return;
+  chatView.search = { query, before: null };
+  chatSearchResults.replaceChildren();
+  loadChatSearch(chatView);
+});
+chatSearchMore?.addEventListener('click', () => loadChatSearch(chatView));
+chatRoomForm?.addEventListener('submit', createChatRoom);
+document.getElementById('chatCancelReply')?.addEventListener('click', () => setChatReply(chatView, null));
+window.addEventListener('focus', () => markCurrentDmRead(chatView));
+document.addEventListener('visibilitychange', () => markCurrentDmRead(chatView));
+chatSearch?.addEventListener('toggle', () => markCurrentDmRead(chatView));
+chatMessages?.addEventListener('scroll', () => {
+  if (!chatView.rows || !chatIsVisible()) return;
+  if (chatIsNearLatest()) {
+    chatView.unseen.clear();
+    updateChatNewMessages(chatView);
+    markCurrentDmRead(chatView);
+  }
+  if (chatMessages.scrollTop <= CHAT_AUTO_SCROLL_THRESHOLD && !chatView.historyError) {
+    loadEarlierChatMessages(chatView);
+  }
+}, { passive: true });
 document.getElementById('chatLoungeButton')?.addEventListener('click', () => openChatView());
 document.getElementById('cancelChatReport')?.addEventListener('click', () => chatReportDialog.close());
 chatReportDialog?.addEventListener('cancel', (event) => {
@@ -4076,41 +4123,63 @@ function canMessageMember(userId) {
   return isLoggedIn() && currentUserId && /^\d{15,25}$/.test(userId) && String(userId) !== currentUserId;
 }
 
-function openChatView(member = null) {
+function openChatView(member = null, room = { id: 0, name: 'Robo Lounge' }) {
   if (!isLoggedIn() || (member && !canMessageMember(member.userID))) return;
 
   const recipientId = member ? String(member.userID) : null;
   const recipientName = member?.username || recipientId;
   const title = document.getElementById('chatTitle');
   const loungeButton = document.getElementById('chatLoungeButton');
-  const view = { recipientId, renderKey: null, loading: null, canRemove: false };
+  const view = {
+    key: recipientId ? `dm:${recipientId}` : `room:${room.id}`,
+    room,
+    recipientId, canRemove: false, rows: new Map(), unseen: new Set(),
+    latestId: 0, before: null, changeCursor: null, loading: null,
+    historyLoading: false, historyError: false,
+    readThrough: 0, peerReadThrough: 0, pendingReceipts: new Map(),
+    reply: null, search: null,
+  };
   chatView = view;
   showSection('chatSection');
   document.getElementById('chatChannelLabel').textContent = member ? 'Direct message' : 'Community channel';
-  title.textContent = member ? recipientName : 'Robo Lounge';
+  title.textContent = member ? recipientName : room.name;
   document.getElementById('chatSubtitle').textContent = member
-    ? 'Private conversation. Messages you report are shared with Volt admins.'
+    ? 'Private conversation. Reporting a message shares your saved conversation with Volt admins.'
     : 'Catch up with the crew and share what you are working on.';
   document.getElementById('chatPresencePanel').hidden = Boolean(member);
-  loungeButton.hidden = !member;
+  loungeButton.hidden = !member && room.id === 0;
   chatMessages.setAttribute('aria-label', member ? `Messages with ${recipientName}` : 'Chat messages');
-  chatMessages.innerHTML = '<div class="chat-state">Loading messages…</div>';
+  chatRows.replaceChildren();
+  chatSearch.open = false;
+  chatSearchInput.value = '';
+  chatSearchResults.replaceChildren();
+  chatSearchStatus.textContent = '';
+  chatSearchMore.hidden = true;
+  setChatReply(view, null);
+  chatEmptyState.textContent = 'Loading messages…';
+  chatEmptyState.hidden = false;
+  updateChatHistoryControls(view);
   chatActionStatus.textContent = '';
   chatNewMessagesButton.hidden = true;
-  chatInput.value = chatDrafts.get(recipientId) || '';
+  chatInput.value = chatDrafts.get(view.key) || '';
   syncChatComposer();
   setChatConnectionStatus('Connecting…');
   updateActiveConversation();
-  loadChatMessages({ forceScrollToBottom: true });
+  renderChatRooms();
+  loadChatMessages();
   refreshChatSidebar();
   startChatPolling();
   startChatPresencePolling();
-  if (member) title.focus();
-  else checkCurrentUserIsAdmin().then(async (isAdmin) => {
-    if (!isAdmin || view !== chatView) return;
+  if (member || room.id) title.focus();
+  checkCurrentUserIsAdmin().then((isAdmin) => {
+    if (view !== chatView) return;
+    canManageChatRooms = Boolean(isAdmin);
+    renderChatRooms();
+    if (!isAdmin || member) return;
     view.canRemove = true;
-    await view.loading;
-    if (view === chatView && chatIsVisible()) loadChatMessages();
+    for (const [id, row] of view.rows) {
+      addChatDeleteButton(row.querySelector('.chat-message-header'), id, view);
+    }
   });
 }
 
@@ -4118,8 +4187,11 @@ function chatIsVisible() {
   return document.getElementById('chatSection')?.style.display === 'block';
 }
 
-function chatMessagesUrl(view) {
-  return view.recipientId ? `/api/chat/direct/${encodeURIComponent(view.recipientId)}` : '/api/chat/messages';
+function chatMessagesUrl(view, params = {}) {
+  const base = view.recipientId ? `/api/chat/direct/${encodeURIComponent(view.recipientId)}` : '/api/chat/messages';
+  const query = new URLSearchParams(params);
+  if (!view.recipientId && view.room.id) query.set('room', view.room.id);
+  return query.size ? `${base}?${query}` : base;
 }
 
 function setChatConnectionStatus(message, isError = false) {
@@ -4149,94 +4221,99 @@ function openChatUserProfile(userId) {
   }
 }
 
-function renderChatMessages(messages, chatMessages, view) {
-  chatMessages.innerHTML = '';
+function makeChatMessageRow(msg, view) {
+  const currentUserId = localStorage.getItem('discordUserID');
+  const row = document.createElement('article');
+  const isSelf = String(msg.userID) === String(currentUserId);
+  row.className = `chat-message ${msg.is_admin ? 'admin' : 'user'}${isSelf ? ' self' : ''}`;
 
-  if (!messages.length) {
-    const empty = document.createElement('div');
-    empty.className = 'chat-state';
-    empty.textContent = view.recipientId ? 'No direct messages yet.' : 'No messages yet. Start the conversation.';
-    chatMessages.appendChild(empty);
-    return;
+  const displayName = msg.username || msg.userID || 'Unknown';
+  const avatar = document.createElement('button');
+  avatar.type = 'button';
+  avatar.className = 'chat-avatar';
+  avatar.setAttribute('aria-label', `View ${displayName}'s profile`);
+  avatar.addEventListener('click', () => openChatUserProfile(msg.userID));
+
+  const avatarFallback = document.createElement('span');
+  avatarFallback.className = 'chat-avatar-fallback';
+  avatarFallback.textContent = String(displayName).trim().charAt(0).toUpperCase() || '?';
+
+  const avatarImage = document.createElement('img');
+  avatarImage.className = 'chat-avatar-image';
+  avatarImage.alt = '';
+  avatar.append(avatarFallback, avatarImage);
+  hydrateUserAvatar(msg.userID, avatarImage);
+
+  const content = document.createElement('div');
+  content.className = 'chat-message-content';
+
+  const header = document.createElement('div');
+  header.className = 'chat-message-header';
+
+  const name = document.createElement('button');
+  name.type = 'button';
+  name.className = 'chat-author';
+  name.textContent = isSelf ? `${displayName} (you)` : displayName;
+  name.addEventListener('click', () => openChatUserProfile(msg.userID));
+  header.appendChild(name);
+
+  if (msg.is_admin) {
+    const badge = document.createElement('span');
+    badge.className = 'chat-admin-badge';
+    badge.textContent = 'Admin';
+    header.appendChild(badge);
   }
 
-  const currentUserId = localStorage.getItem('discordUserID');
-  messages.forEach((msg) => {
-    const row = document.createElement('article');
-    const isSelf = String(msg.userID) === String(currentUserId);
-    row.className = `chat-message ${msg.is_admin ? 'admin' : 'user'}${isSelf ? ' self' : ''}`;
+  const createdAt = Number(msg.created_at);
+  if (Number.isFinite(createdAt)) {
+    const timestamp = document.createElement('time');
+    const createdDate = new Date(createdAt * 1000);
+    timestamp.className = 'chat-timestamp';
+    timestamp.dateTime = createdDate.toISOString();
+    timestamp.textContent = formatChatTimestamp(createdAt);
+    timestamp.title = createdDate.toLocaleString();
+    header.appendChild(timestamp);
+  }
 
-    const displayName = msg.username || msg.userID || 'Unknown';
-    const avatar = document.createElement('button');
-    avatar.type = 'button';
-    avatar.className = 'chat-avatar';
-    avatar.setAttribute('aria-label', `View ${displayName}'s profile`);
-    avatar.addEventListener('click', () => openChatUserProfile(msg.userID));
+  header.appendChild(makeChatAction('Reply', () => setChatReply(view, msg, true)));
+  if (view.recipientId && isSelf) {
+    const receipt = document.createElement('span');
+    receipt.className = 'chat-read-state';
+    receipt.textContent = msg.id <= view.peerReadThrough ? 'Read' : 'Sent';
+    if (msg.id > view.peerReadThrough) view.pendingReceipts.set(msg.id, receipt);
+    header.appendChild(receipt);
+  }
 
-    const avatarFallback = document.createElement('span');
-    avatarFallback.className = 'chat-avatar-fallback';
-    avatarFallback.textContent = String(displayName).trim().charAt(0).toUpperCase() || '?';
+  if (view.recipientId && !isSelf) {
+    const report = makeChatAction(msg.reported ? 'Reported' : 'Report', () => {
+      activeChatReport = { id: msg.id, view };
+      chatReportForm.reset();
+      chatReportStatus.textContent = '';
+      chatReportDialog.showModal();
+    });
+    report.dataset.chatReport = '';
+    report.disabled = Boolean(msg.reported);
+    header.appendChild(report);
+  } else if (view.canRemove) {
+    addChatDeleteButton(header, msg.id, view);
+  }
 
-    const avatarImage = document.createElement('img');
-    avatarImage.className = 'chat-avatar-image';
-    avatarImage.alt = '';
-    avatar.append(avatarFallback, avatarImage);
-    hydrateUserAvatar(msg.userID, avatarImage);
+  const text = document.createElement('p');
+  text.className = 'chat-message-text';
+  text.textContent = msg.message;
 
-    const content = document.createElement('div');
-    content.className = 'chat-message-content';
-
-    const header = document.createElement('div');
-    header.className = 'chat-message-header';
-
-    const name = document.createElement('button');
-    name.type = 'button';
-    name.className = 'chat-author';
-    name.textContent = isSelf ? `${displayName} (you)` : displayName;
-    name.addEventListener('click', () => openChatUserProfile(msg.userID));
-    header.appendChild(name);
-
-    if (msg.is_admin) {
-      const badge = document.createElement('span');
-      badge.className = 'chat-admin-badge';
-      badge.textContent = 'Admin';
-      header.appendChild(badge);
-    }
-
-    const createdAt = Number(msg.created_at);
-    if (Number.isFinite(createdAt)) {
-      const timestamp = document.createElement('time');
-      const createdDate = new Date(createdAt * 1000);
-      timestamp.className = 'chat-timestamp';
-      timestamp.dateTime = createdDate.toISOString();
-      timestamp.textContent = formatChatTimestamp(createdAt);
-      timestamp.title = createdDate.toLocaleString();
-      header.appendChild(timestamp);
-    }
-
-    if (view.recipientId && !isSelf) {
-      const report = makeChatAction(msg.reported ? 'Reported' : 'Report', () => {
-        activeChatReport = { id: msg.id, view };
-        chatReportForm.reset();
-        chatReportStatus.textContent = '';
-        chatReportDialog.showModal();
-      });
-      report.disabled = Boolean(msg.reported);
-      header.appendChild(report);
-    } else if (view.canRemove) {
-      header.appendChild(makeChatAction('Delete', (event) => removePublicChatMessage(msg.id, view, event.currentTarget)));
-    }
-
-    const text = document.createElement('p');
-    text.className = 'chat-message-text';
-    text.textContent = msg.message;
-
-    content.appendChild(header);
-    content.appendChild(text);
-    row.appendChild(avatar);
-    row.appendChild(content);
-    chatMessages.appendChild(row);
-  });
+  content.appendChild(header);
+  if (msg.replyTo) {
+    const quote = document.createElement('div');
+    quote.className = 'chat-reply';
+    quote.dataset.replyTo = msg.replyTo;
+    quote.textContent = msg.replyMessage ? `${msg.replyAuthor || 'Member'}: ${msg.replyMessage}` : 'Original message unavailable';
+    content.appendChild(quote);
+  }
+  content.appendChild(text);
+  row.appendChild(avatar);
+  row.appendChild(content);
+  return row;
 }
 
 function makeChatAction(label, onClick) {
@@ -4248,8 +4325,20 @@ function makeChatAction(label, onClick) {
   return button;
 }
 
+function addChatDeleteButton(header, id, view) {
+  header.appendChild(makeChatAction('Delete', (event) => removePublicChatMessage(id, view, event.currentTarget)));
+}
+
+function setChatReply(view, message, focus = false) {
+  if (view !== chatView) return;
+  view.reply = message;
+  chatReplyDraft.hidden = !message;
+  chatReplyDraftText.textContent = message ? `Replying to ${message.username}: ${message.message.slice(0, 120)}` : '';
+  if (focus) chatInput.focus({ preventScroll: true });
+}
+
 async function removePublicChatMessage(id, view, button) {
-  if (!window.confirm('Delete this message from Robo Lounge for everyone?')) return;
+  if (!window.confirm(`Delete this message from ${view.room.name} for everyone?`)) return;
   button.disabled = true;
   try {
     const response = await fetch(`/api/chat/messages/${id}`, {
@@ -4281,7 +4370,7 @@ async function submitChatReport(event) {
     const response = await fetch(`/api/chat/direct/messages/${id}/report`, {
       method: 'POST',
       headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ reason: chatReportReason.value }),
+      body: JSON.stringify({ reason: chatReportReason.value, shareConversation: true }),
     });
     if (!response.ok) {
       const payload = await parseResponsePayload(response);
@@ -4333,7 +4422,11 @@ async function loadAdminChatReports() {
         makeChatAction('Dismiss report', () => resolveAdminChatReport(report.messageId, 'dismiss', actions)),
         makeChatAction('Remove message', () => resolveAdminChatReport(report.messageId, 'remove', actions)),
       );
-      card.append(title, meta, message, reason, actions);
+      const conversation = report.conversationShared
+        ? renderAdminReportConversation(report.messageId)
+        : document.createElement('p');
+      if (!report.conversationShared) conversation.textContent = 'Only the reported message was shared.';
+      card.append(title, meta, message, reason, conversation, actions);
       list.appendChild(card);
     });
     status.textContent = reports.length ? '' : 'No pending reports.';
@@ -4342,6 +4435,68 @@ async function loadAdminChatReports() {
   } finally {
     if (version === adminReportLoadVersion) refresh.disabled = false;
   }
+}
+
+function renderAdminReportConversation(reportMessageId) {
+  const details = document.createElement('details');
+  details.className = 'chat-report-conversation';
+  const summary = document.createElement('summary');
+  summary.textContent = 'Full conversation at time of report';
+  const list = document.createElement('ol');
+  const status = document.createElement('p');
+  status.className = 'chat-moderation-status';
+  status.setAttribute('role', 'status');
+  const more = makeChatAction('Load more messages', loadPage);
+  more.hidden = true;
+  details.append(summary, list, status, more);
+
+  let cursor = 0;
+  let loaded = false;
+  details.addEventListener('toggle', () => {
+    if (details.open && !loaded) loadPage();
+  });
+
+  async function loadPage() {
+    if (more.disabled) return;
+    more.disabled = true;
+    status.textContent = 'Loading conversation…';
+    try {
+      const response = await fetch(`/api/chat/direct/reports/${reportMessageId}/conversation?after=${cursor}`, {
+        headers: getAuthHeaders(),
+      });
+      const page = await parseResponsePayload(response);
+      if (!response.ok) throw new Error(page.message || 'Could not load the conversation.');
+      for (const message of page.messages) {
+        const row = document.createElement('li');
+        const meta = document.createElement('p');
+        const date = new Date(message.sentAt * 1000).toLocaleString();
+        meta.textContent = `${message.senderName} (${message.senderId}) · ${date}`;
+        if (message.id === reportMessageId) {
+          row.classList.add('is-reported');
+          meta.textContent += ' · Reported message';
+        }
+        if (message.removed) meta.textContent += ' · Removed from chat';
+        const body = document.createElement('p');
+        body.className = 'chat-message-text';
+        body.textContent = message.message;
+        row.append(meta, body);
+        list.appendChild(row);
+      }
+      loaded = true;
+      cursor = page.nextCursor;
+      more.textContent = 'Load more messages';
+      more.hidden = cursor === null;
+      status.textContent = list.childElementCount ? '' : 'No conversation messages are available.';
+    } catch (error) {
+      status.textContent = error.message || 'Could not load the conversation.';
+      more.textContent = 'Retry loading messages';
+      more.hidden = false;
+    } finally {
+      more.disabled = false;
+    }
+  }
+
+  return details;
 }
 
 async function resolveAdminChatReport(id, action, actions) {
@@ -4367,13 +4522,115 @@ async function resolveAdminChatReport(id, action, actions) {
   }
 }
 
-async function loadChatMessages({ forceScrollToBottom = false } = {}) {
-  const token = localStorage.getItem('token');
-  if (!token || !chatMessages) return;
+function chatIsNearLatest() {
+  return chatMessages.scrollHeight - chatMessages.scrollTop - chatMessages.clientHeight <= CHAT_AUTO_SCROLL_THRESHOLD;
+}
 
+function updateChatNewMessages(view) {
+  const count = view.unseen.size;
+  chatNewMessagesButton.hidden = count === 0;
+  chatNewMessagesButton.textContent = `↓ ${count} new ${count === 1 ? 'message' : 'messages'}`;
+}
+
+function scrollChatToLatest(view) {
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+  view.unseen.clear();
+  updateChatNewMessages(view);
+}
+
+function updateChatHistoryControls(view) {
+  chatLoadEarlier.hidden = view.before === null;
+  chatLoadEarlier.setAttribute('aria-disabled', String(view.historyLoading));
+  chatLoadEarlier.textContent = view.historyLoading ? 'Loading earlier messages…'
+    : view.historyError ? 'Retry loading earlier messages' : 'Load earlier messages';
+  chatHistoryStatus.textContent = view.historyError ? 'Could not load earlier messages.'
+    : view.before === null && view.latestId ? 'Beginning of conversation' : '';
+}
+
+function updateChatEmptyState(view) {
+  chatEmptyState.hidden = view.rows.size > 0 || view.before !== null;
+  if (!chatEmptyState.hidden) {
+    chatEmptyState.textContent = view.recipientId ? 'No direct messages yet.' : 'No messages yet. Start the conversation.';
+  }
+}
+
+function preserveChatPosition(change, removedIds = new Set()) {
+  const viewportTop = chatMessages.getBoundingClientRect().top;
+  const rows = chatRows.children;
+  let first = 0;
+  let end = rows.length;
+  while (first < end) {
+    const middle = Math.floor((first + end) / 2);
+    if (rows[middle].getBoundingClientRect().bottom > viewportTop) end = middle;
+    else first = middle + 1;
+  }
+  while (rows[first] && removedIds.has(Number(rows[first].dataset.messageId))) first += 1;
+  const anchor = rows[first];
+  const top = anchor?.getBoundingClientRect().top;
+  change();
+  if (anchor) chatMessages.scrollTop += anchor.getBoundingClientRect().top - top;
+}
+
+function insertChatRows(view, messages, earlier = false) {
+  const fragment = document.createDocumentFragment();
+  for (const message of messages) {
+    if (view.rows.has(message.id)) continue;
+    const row = makeChatMessageRow(message, view);
+    row.dataset.messageId = message.id;
+    view.rows.set(message.id, row);
+    fragment.appendChild(row);
+  }
+  if (earlier) chatRows.prepend(fragment);
+  else chatRows.appendChild(fragment);
+}
+
+async function fetchChatPage(view, params) {
+  const response = await fetch(chatMessagesUrl(view, params), {
+    headers: getAuthHeaders(),
+    cache: 'no-store',
+  });
+  if (!response.ok) {
+    const error = new Error('Failed to load chat.');
+    error.status = response.status;
+    throw error;
+  }
+  return response.json();
+}
+
+async function loadEarlierChatMessages(view) {
+  if (!view.before || view.historyLoading || view !== chatView || !chatIsVisible()) return;
+  view.historyLoading = true;
+  view.historyError = false;
+  preserveChatPosition(() => updateChatHistoryControls(view));
+  try {
+    await view.loading;
+    if (view !== chatView || !chatIsVisible()) return;
+    const page = await fetchChatPage(view, { before: view.before });
+    if (view !== chatView) return;
+    preserveChatPosition(() => {
+      insertChatRows(view, page.messages, true);
+      view.before = page.hasMore ? page.messages[0].id : null;
+      if (view.before === null && document.activeElement === chatLoadEarlier) {
+        chatMessages.focus({ preventScroll: true });
+      }
+      updateChatEmptyState(view);
+      updateChatHistoryControls(view);
+    });
+  } catch (error) {
+    view.historyError = true;
+  } finally {
+    view.historyLoading = false;
+    if (view === chatView) {
+      preserveChatPosition(() => updateChatHistoryControls(view));
+    }
+  }
+}
+
+async function loadChatMessages() {
   const view = chatView;
+  if (!view.rows || view.historyLoading || !localStorage.getItem('token')) return;
   if (view.loading) return view.loading;
-  view.loading = refreshChatMessages(view, token, forceScrollToBottom);
+  view.loading = refreshChatMessages(view);
   try {
     await view.loading;
   } finally {
@@ -4381,63 +4638,183 @@ async function loadChatMessages({ forceScrollToBottom = false } = {}) {
   }
 }
 
-async function refreshChatMessages(view, token, forceScrollToBottom) {
+async function refreshChatMessages(view) {
   try {
-    const response = await fetch(chatMessagesUrl(view), {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!response.ok) throw new Error('Failed to load chat.');
-    const messages = await response.json();
-    if (view !== chatView) return;
-
-    const distanceFromBottom =
-      chatMessages.scrollHeight - chatMessages.scrollTop - chatMessages.clientHeight;
-    const shouldStickToBottom =
-      forceScrollToBottom || distanceFromBottom <= CHAT_AUTO_SCROLL_THRESHOLD;
-    const lastMessageId = messages.at(-1)?.id || 0;
-    const renderKey = JSON.stringify([view.canRemove, messages.map((msg) => [msg.id, msg.reported])]);
-    const hasNewContent = renderKey !== view.renderKey;
-
-    if (hasNewContent) {
-      renderChatMessages(messages, chatMessages, view);
-      view.renderKey = renderKey;
+    if (view.changeCursor === null) {
+      const page = await fetchChatPage(view, { page: 1 });
+      if (view !== chatView) return;
+      updateDmReceipts(view, page);
+      insertChatRows(view, page.messages);
+      view.latestId = page.messages.at(-1)?.id ?? 0;
+      view.before = page.hasMore ? page.messages[0].id : null;
+      view.changeCursor = page.changeCursor;
+      updateChatHistoryControls(view);
+      updateChatEmptyState(view);
+      scrollChatToLatest(view);
+    } else {
+      // Catch up after a reconnect while leaving time for other chat actions.
+      for (let batch = 0; batch < 4; batch += 1) {
+        const page = await fetchChatPage(view, { after: view.latestId, changesSince: view.changeCursor });
+        if (view !== chatView) return;
+        applyChatUpdates(view, page);
+        if ((!page.hasMore && !page.hasMoreChanges) || view.historyLoading || !chatIsVisible()) break;
+      }
     }
-
-    if (shouldStickToBottom) {
-      chatMessages.scrollTop = chatMessages.scrollHeight;
-      document.getElementById('chatNewMessages')?.setAttribute('hidden', '');
-    } else if (lastMessageId > view.lastMessageId) {
-      document.getElementById('chatNewMessages')?.removeAttribute('hidden');
-    }
-    view.lastMessageId = lastMessageId;
-    if (!chatSending.has(view.recipientId)) setChatConnectionStatus('Auto-refreshing');
+    markCurrentDmRead(view);
+    if (!chatSending.has(view.key)) setChatConnectionStatus('Auto-refreshing');
   } catch (error) {
     if (view !== chatView) return;
-    console.error('❌ Failed to load chat messages:', error);
-    setChatConnectionStatus('Reconnecting...', true);
-    if (view.renderKey === null) {
-      chatMessages.innerHTML = '<div class="chat-state">Chat could not be loaded. Retrying...</div>';
+    if (error.status === 404 && !view.recipientId && view.room.id) {
+      openChatView();
+      chatRoomStatus.textContent = `${view.room.name} is no longer available.`;
+      return;
     }
+    console.error('Failed to load chat messages:', error);
+    setChatConnectionStatus('Reconnecting…', true);
+    if (view.changeCursor === null) chatEmptyState.textContent = 'Chat could not be loaded. Retrying…';
+  }
+}
+
+function applyChatUpdates(view, page) {
+  updateDmReceipts(view, page);
+  const wasEmpty = view.latestId === 0;
+  view.latestId = page.messages.at(-1)?.id ?? view.latestId;
+  view.changeCursor = page.changeCursor;
+  if (!page.messages.length && !page.updates.length) return;
+
+  const stickToLatest = chatIsNearLatest();
+  const removedIds = new Set(page.updates.filter((update) => update.removed).map((update) => update.messageId));
+  const update = () => {
+    insertChatRows(view, page.messages);
+    for (const message of page.messages) {
+      if (!stickToLatest) view.unseen.add(message.id);
+    }
+    for (const { messageId, removed } of page.updates) {
+      const row = view.rows.get(messageId);
+      if (removed) {
+        row?.remove();
+        view.rows.delete(messageId);
+        view.unseen.delete(messageId);
+        view.pendingReceipts.delete(messageId);
+        for (const quote of chatRows.querySelectorAll(`[data-reply-to="${messageId}"]`)) {
+          quote.textContent = 'Original message unavailable';
+        }
+        chatSearchResults.replaceChildren();
+        if (view.search) {
+          view.search = null;
+          chatSearchStatus.textContent = 'Run the search again to refresh these results.';
+          chatSearchMore.hidden = true;
+        }
+        if (view.reply?.id === messageId) setChatReply(view, null);
+      } else {
+        const report = row?.querySelector('[data-chat-report]');
+        if (report) {
+          report.textContent = 'Reported';
+          report.disabled = true;
+        }
+      }
+    }
+    updateChatEmptyState(view);
+    if (wasEmpty) updateChatHistoryControls(view);
+  };
+
+  if (stickToLatest) {
+    update();
+    scrollChatToLatest(view);
+  } else {
+    if (removedIds.size || !chatEmptyState.hidden) preserveChatPosition(update, removedIds);
+    else update();
+    updateChatNewMessages(view);
+  }
+}
+
+function updateDmReceipts(view, page) {
+  if (!view.recipientId) return;
+  view.readThrough = Math.max(view.readThrough, page.readThrough ?? 0);
+  const through = page.peerReadThrough ?? 0;
+  if (through <= view.peerReadThrough) return;
+  view.peerReadThrough = through;
+  for (const [id, receipt] of view.pendingReceipts) {
+    if (id > through) continue;
+    receipt.textContent = 'Read';
+    view.pendingReceipts.delete(id);
+  }
+}
+
+async function markCurrentDmRead(view) {
+  if (view !== chatView || !view.recipientId || !chatIsVisible() || !document.hasFocus() ||
+      document.hidden || chatSearch.open || view.markingRead || !chatIsNearLatest() ||
+      view.latestId <= view.readThrough) return;
+  const throughId = view.latestId;
+  view.markingRead = true;
+  try {
+    const response = await fetch(`${chatMessagesUrl(view)}/read`, {
+      method: 'POST',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ throughId }),
+    });
+    if (response.ok) {
+      view.readThrough = Math.max(view.readThrough, throughId);
+      if (view === chatView) loadDirectConversations();
+    }
+  } catch (error) {
+    console.error('Could not sync DM read status:', error);
+  } finally {
+    view.markingRead = false;
+  }
+}
+
+async function loadChatSearch(view) {
+  const search = view.search;
+  if (!search || search.loading) return;
+  search.loading = true;
+  chatSearchMore.hidden = true;
+  chatSearchStatus.textContent = 'Searching…';
+  try {
+    const page = await fetchChatPage(view, search.before ? { q: search.query, before: search.before } : { q: search.query });
+    if (view !== chatView || view.search !== search) return;
+    for (const message of page.messages.slice().reverse()) {
+      const row = document.createElement('li');
+      const heading = document.createElement('strong');
+      heading.textContent = `${message.username} · ${formatChatTimestamp(message.created_at)}`;
+      const body = document.createElement('div');
+      body.className = 'chat-search-result';
+      body.textContent = message.message;
+      row.append(heading, body, makeChatAction('Reply', () => {
+        chatSearch.open = false;
+        setChatReply(view, message, true);
+      }));
+      chatSearchResults.appendChild(row);
+    }
+    search.before = page.hasMore ? page.messages[0].id : null;
+    chatSearchMore.hidden = !search.before;
+    chatSearchStatus.textContent = chatSearchResults.childElementCount ? '' : 'No matching messages.';
+  } catch (error) {
+    if (view !== chatView || view.search !== search) return;
+    chatSearchStatus.textContent = 'Search failed. Try again.';
+    chatSearchMore.hidden = !search.before;
+  } finally {
+    search.loading = false;
   }
 }
 
 async function sendChatMessage() {
   if (!isLoggedIn() || !chatInput) return;
   const view = chatView;
-  const { recipientId } = view;
+  const { recipientId, key, reply } = view;
   const draft = chatInput.value;
   const message = draft.trim();
-  if (!message || chatSending.has(recipientId)) return;
+  if (!message || chatSending.has(key)) return;
 
-  chatDrafts.set(recipientId, draft);
-  chatSending.add(recipientId);
+  chatDrafts.set(key, draft);
+  chatSending.add(key);
   syncChatComposer();
   setChatConnectionStatus('Sending…');
   try {
     const response = await fetch(chatMessagesUrl(view), {
       method: 'POST',
       headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, replyTo: reply?.id }),
     });
 
     if (!response.ok) {
@@ -4445,28 +4822,29 @@ async function sendChatMessage() {
       throw new Error(result.message || 'Failed to send message.');
     }
 
-    if (chatDrafts.get(recipientId) === draft) {
-      chatDrafts.delete(recipientId);
-      if (chatView.recipientId === recipientId) chatInput.value = '';
+    if (chatDrafts.get(key) === draft) {
+      chatDrafts.delete(key);
+      if (chatView.key === key) chatInput.value = '';
     }
+    if (view.reply === reply) setChatReply(view, null);
     if (recipientId) loadDirectConversations();
 
     const activeView = chatView;
-    if (activeView.recipientId === recipientId && chatIsVisible()) {
+    if (activeView.key === key && chatIsVisible()) {
       await activeView.loading;
       if (activeView === chatView && chatIsVisible()) {
-        chatInput.focus();
-        loadChatMessages({ forceScrollToBottom: true });
+        chatInput.focus({ preventScroll: true });
+        loadChatMessages();
       }
     }
   } catch (error) {
     console.error('❌ Failed to send chat message:', error);
-    if (chatView.recipientId === recipientId && chatIsVisible()) {
+    if (chatView.key === key && chatIsVisible()) {
       showConfirmationPopup(`❌ ${escapeHtml(error.message || 'Failed to send message.')}`);
       setChatConnectionStatus('Message not sent', true);
     }
   } finally {
-    chatSending.delete(recipientId);
+    chatSending.delete(key);
     syncChatComposer();
   }
 }
@@ -4489,11 +4867,105 @@ function renderDirectConversations(conversations) {
     button.type = 'button';
     button.dataset.recipientId = member.userID;
     button.textContent = member.username || member.userID;
+    if (member.unreadCount) {
+      const badge = document.createElement('span');
+      badge.className = 'chat-unread-count';
+      badge.textContent = member.unreadCount > 99 ? '99+' : String(member.unreadCount);
+      badge.setAttribute('aria-label', `${member.unreadCount} unread messages`);
+      button.appendChild(badge);
+    }
     button.addEventListener('click', () => openChatView(member));
     row.appendChild(button);
     return row;
   }));
   updateActiveConversation();
+}
+
+function renderChatRooms() {
+  const activeRoom = chatView.recipientId ? null : chatView.room?.id;
+  const key = JSON.stringify([chatRooms, activeRoom, canManageChatRooms]);
+  if (key === chatRoomRenderKey) return;
+  chatRoomRenderKey = key;
+  chatRoomForm.hidden = !canManageChatRooms;
+  const rooms = chatRooms.length ? chatRooms : [{ id: 0, name: 'Robo Lounge' }];
+  chatRoomList.replaceChildren(...rooms.map((room) => {
+    const row = document.createElement('li');
+    const open = makeChatAction(room.name, () => openChatView(null, room));
+    open.setAttribute('aria-current', String(room.id === activeRoom));
+    row.appendChild(open);
+    if (canManageChatRooms && room.id) {
+      const remove = makeChatAction('Delete', () => deleteChatRoom(room, remove));
+      remove.setAttribute('aria-label', `Delete room ${room.name}`);
+      row.appendChild(remove);
+    }
+    return row;
+  }));
+}
+
+async function loadChatRooms() {
+  if (chatRoomsLoading) return;
+  chatRoomsLoading = true;
+  const revision = chatRoomsRevision;
+  try {
+    const response = await fetch('/api/chat/rooms', { headers: getAuthHeaders(), cache: 'no-store' });
+    if (!response.ok) throw new Error('Could not load chat rooms.');
+    const rooms = await response.json();
+    if (revision !== chatRoomsRevision) return;
+    chatRooms = rooms;
+    renderChatRooms();
+  } catch (error) {
+    if (!chatRooms.length) chatRoomStatus.textContent = error.message;
+  } finally {
+    chatRoomsLoading = false;
+  }
+}
+
+async function changeChatRoom(url, method, body) {
+  const response = await fetch(url, {
+    method,
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(body),
+  });
+  const result = await parseResponsePayload(response);
+  if (!response.ok) throw new Error(result.message || 'Could not update the chat room.');
+  return result;
+}
+
+async function createChatRoom(event) {
+  event.preventDefault();
+  const name = chatRoomName.value.trim();
+  const submit = chatRoomForm.querySelector('[type="submit"]');
+  if (!name || submit.disabled) return;
+  submit.disabled = true;
+  try {
+    const room = await changeChatRoom('/api/chat/rooms', 'POST', { name });
+    chatRoomsRevision += 1;
+    chatRooms = [...(chatRooms.length ? chatRooms : [{ id: 0, name: 'Robo Lounge' }]), room];
+    chatRoomForm.reset();
+    openChatView(null, room);
+    chatRoomStatus.textContent = `Created ${room.name}.`;
+  } catch (error) {
+    chatRoomStatus.textContent = error.message;
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+async function deleteChatRoom(room, button) {
+  if (!window.confirm(`Delete the chat room “${room.name}” for everyone?`)) return;
+  button.disabled = true;
+  try {
+    await changeChatRoom(`/api/chat/rooms/${room.id}`, 'DELETE');
+    chatRoomsRevision += 1;
+    chatRooms = chatRooms.filter((entry) => entry.id !== room.id);
+    if (!chatView.recipientId && chatView.room.id === room.id) openChatView();
+    renderChatRooms();
+    chatRoomStatus.textContent = `Deleted ${room.name}.`;
+  } catch (error) {
+    chatRoomStatus.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function loadDirectConversations() {
@@ -4574,6 +5046,7 @@ function startChatPolling() {
 }
 
 async function refreshChatSidebar() {
+  loadChatRooms();
   loadDirectConversations();
   if (chatView.recipientId) return;
   await pingChatPresence();

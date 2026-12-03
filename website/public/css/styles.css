@@ -852,8 +852,113 @@ code {
   border: 1px solid rgba(242, 162, 75, 0.55);
   border-radius: 12px 12px 0 0;
   overflow-y: auto;
+  overflow-anchor: none;
   box-shadow: 0 3px 6px rgba(0, 0, 0, 0.3);
-  scroll-behavior: smooth;
+  scroll-behavior: auto;
+}
+
+.chat-history {
+  color: var(--text-secondary, var(--text-primary));
+  font-size: 0.8rem;
+  text-align: center;
+}
+
+.chat-history button {
+  margin-bottom: 8px;
+}
+
+.chat-history button[hidden],
+.chat-state[hidden] {
+  display: none;
+}
+
+.chat-history span:not(:empty) {
+  display: block;
+  margin-bottom: 8px;
+}
+
+.chat-search,
+.chat-reply {
+  color: var(--text-primary);
+  font: 0.875rem/1.4 system-ui, sans-serif;
+  text-align: left;
+  text-transform: none;
+}
+
+.chat-search {
+  margin-bottom: 8px;
+}
+
+.chat-search summary {
+  cursor: pointer;
+  padding: 6px 0;
+}
+
+.chat-search form,
+#chatRoomForm {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.chat-search input,
+#chatRoomForm input {
+  flex: 1;
+  min-width: 0;
+}
+
+#chatRoomForm[hidden],
+.chat-search button[hidden],
+.chat-reply[hidden] {
+  display: none;
+}
+
+#chatSearchResults {
+  max-height: 14rem;
+  overflow: auto;
+}
+
+.chat-search-result {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+#chatSearchResults li {
+  display: block;
+}
+
+#chatSearchResults li::before {
+  display: none;
+}
+
+.chat-reply {
+  display: block;
+  border-inline-start: 2px solid var(--accent);
+  margin: 4px 0;
+  padding: 4px 8px;
+  overflow-wrap: anywhere;
+}
+
+.chat-reply button {
+  margin-inline-start: 6px;
+}
+
+.chat-read-state {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
+.chat-unread-count {
+  margin-inline-start: 6px;
+  color: var(--accent);
+  font-weight: bold;
+}
+
+#chatRoomList button[aria-label] {
+  width: auto;
+  flex: 0 0 auto;
+  font-size: 0.75rem;
 }
 
 .chat-message {
@@ -1085,6 +1190,37 @@ code {
   padding-left: 12px;
   border-left: 2px solid var(--accent);
   white-space: pre-wrap;
+}
+
+.chat-report-conversation {
+  margin-top: 12px;
+}
+
+.chat-report-conversation summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.chat-report-conversation ol {
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chat-report-conversation li {
+  padding: 8px 12px;
+  border-left: 2px solid transparent;
+  border-bottom: 1px solid rgba(242, 162, 75, 0.18);
+}
+
+.chat-report-conversation li.is-reported {
+  border-left-color: var(--accent);
+}
+
+.chat-report-conversation li p:first-child {
+  margin: 0 0 4px;
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
 }
 
 .chat-state {
