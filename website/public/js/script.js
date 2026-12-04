@@ -4288,7 +4288,7 @@ function renderRpsReveal(container, round, serverTime) {
   const status = document.createElement('p');
   status.setAttribute('role', 'status');
   if (!round) {
-    status.textContent = 'Challenge an online member, someone in the chat, or a DM partner.';
+    status.textContent = 'Choose RPS next to a player in the Online now list to start a challenge.';
     stage.append(status);
     container.replaceChildren(stage);
     return;
@@ -4784,19 +4784,6 @@ function makeChatMessageRow(msg, view) {
   }
 
   header.appendChild(makeChatAction('Reply', () => setChatReply(view, msg, true)));
-  if (!isSelf && canMessageMember(String(msg.userID))) {
-    const directMessage = makeChatAction('Message', () => openChatView({
-      userID: String(msg.userID),
-      username: displayName,
-    }));
-    directMessage.setAttribute('aria-label', `Direct message ${displayName}`);
-    const challenge = makeChatAction('RPS', () => openRpsChallengeDialog({
-      userID: String(msg.userID),
-      username: displayName,
-    }));
-    challenge.setAttribute('aria-label', `Challenge ${displayName} to rock paper scissors`);
-    header.append(directMessage, challenge);
-  }
   if (view.recipientId && isSelf) {
     const receipt = document.createElement('span');
     receipt.className = 'chat-read-state';
