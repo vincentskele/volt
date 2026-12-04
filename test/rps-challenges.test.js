@@ -1,0 +1,127 @@
+'use strict';
+
+const { once } = require('node:events');
+const { promisify } = require('node:util');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const express = require('express');
+const sqlite3 = require('sqlite3');
+const { registerRpsChallenges } = require('../website/rps-challenges');
+const { createRpsResults } = require('../utils/rpsResults');
+
+const ALICE = '100000000000000001';
+const BOB = '100000000000000002';
+
+function createHarness(t) {
+  let storedGames = new Map();
+  const balances = new Map([[ALICE, 100], [BOB, 100]]);
+  const members = new Map([[ALICE, 'Alice'], [BOB, 'Bob']]);
+  const app = express();
+  const db = new sqlite3.Database(':memory:');
+  t.after(() => promisify(db.close).call(db));
+  app.use(express.json());
+  registerRpsChallenges(app, {
+    authenticate: (req, res, next) => {
+      req.user = { userId: req.get('X-Test-User'), username: req.get('X-Test-Name') };
+      next();
+    },
+    getBalances: async (userId) => ({ wallet: balances.get(userId) || 0, bank: 0 }),
+    updateWallet: async (userId, amount) => balances.set(userId, (balances.get(userId) || 0) + amount),
+    findHolder: (userId) => members.has(userId) ? { username: members.get(userId) } : null,
+    dbGet: async (sql, [userId]) => members.has(userId) ? { userID: userId, username: members.get(userId) } : null,
+    loadGamesFn: () => new Map([...storedGames].map(([id, game]) => [id, structuredClone(game)])),
+    saveGamesFn: (games) => { storedGames = new Map([...games].map(([id, game]) => [id, structuredClone(game)])); },
+    awardBonus: async () => 4,
+    results: createRpsResults(db),
+  });
+  return { app, balances, getGames: () => storedGames };
+}
+
+test('web members can send, discover, and resolve an RPS challenge', async (t) => {
+  const harness = createHarness(t);
+  const server = harness.app.listen(0, '127.0.0.1');
+  t.after(async () => promisify(server.close).call(server));
+  await once(server, 'listening');
+
+  const request = (path, userId, method = 'GET', body) => fetch(
+    `http://127.0.0.1:${server.address().port}/api/rps/challenges${path}`,
+    {
+      method,
+      headers: { 'X-Test-User': userId, 'Content-Type': 'application/json' },
+      ...(body && { body: JSON.stringify(body) }),
+    },
+  );
+
+  const created = await request('', ALICE, 'POST', {
+    opponentId: BOB,
+    wager: 10,
+    choice: 'rock',
+  });
+  assert.equal(created.status, 201);
+  assert.equal(harness.getGames().size, 1);
+
+  const aliceChallenges = await (await request('', ALICE)).json();
+  assert.equal(aliceChallenges.outgoing[0].opponentName, 'Bob');
+  assert.equal(aliceChallenges.incoming.length, 0);
+
+  const bobChallenges = await (await request('', BOB)).json();
+  assert.deepEqual(
+    bobChallenges.incoming.map(({ opponentName, wager }) => ({ opponentName, wager })),
+    [{ opponentName: 'Alice', wager: 10 }],
+  );
+  assert.equal('choice' in bobChallenges.incoming[0], false);
+  assert.deepEqual(bobChallenges.recent, []);
+
+  const roundId = bobChallenges.incoming[0].id;
+  assert.equal((await request(`/${ALICE}/respond`, BOB, 'POST', { choice: 'paper', roundId: 'stale' })).status, 404);
+  const replies = await Promise.all([
+    request(`/${ALICE}/respond`, BOB, 'POST', { choice: 'scissors', roundId }),
+    request(`/${ALICE}/respond`, BOB, 'POST', { choice: 'scissors', roundId }),
+  ]);
+  assert.deepEqual(replies.map(({ status }) => status).sort(), [200, 404]);
+  const resolvedResponse = replies.find(({ ok }) => ok);
+  assert.equal(resolvedResponse.status, 200);
+  const resolved = await resolvedResponse.json();
+  assert.equal(resolved.result, 'loss');
+  assert.equal(resolved.challengerChoice, 'rock');
+  assert.equal(harness.balances.get(ALICE), 110);
+  assert.equal(harness.balances.get(BOB), 90);
+  assert.equal(harness.getGames().size, 0);
+  assert.equal((await request(`/${ALICE}/respond`, BOB, 'POST', { choice: 'paper' })).status, 404);
+
+  const [alice, bob, spectator] = await Promise.all(
+    [ALICE, BOB, '100000000000000003'].map(async (user) => (await request('', user)).json())
+  );
+  assert.equal(alice.recent[0].id, resolved.round.id);
+  assert.equal(alice.recent[0].revealAt, bob.recent[0].revealAt);
+  assert.equal(bob.recent[0].revealAt, resolved.round.revealAt);
+  assert.ok(resolved.round.revealAt > resolved.serverTime);
+  assert.deepEqual([alice.recent[0].yourMove, alice.recent[0].theirMove, alice.recent[0].outcome],
+    ['rock', 'scissors', 'win']);
+  assert.deepEqual([bob.recent[0].yourMove, bob.recent[0].theirMove, bob.recent[0].outcome],
+    ['scissors', 'rock', 'loss']);
+  assert.deepEqual(spectator.recent, []);
+});
+
+test('RPS challenge validation prevents duplicates and supports declining', async (t) => {
+  const harness = createHarness(t);
+  const server = harness.app.listen(0, '127.0.0.1');
+  t.after(async () => promisify(server.close).call(server));
+  await once(server, 'listening');
+
+  const request = (path, userId, method = 'GET', body) => fetch(
+    `http://127.0.0.1:${server.address().port}/api/rps/challenges${path}`,
+    {
+      method,
+      headers: { 'X-Test-User': userId, 'Content-Type': 'application/json' },
+      ...(body && { body: JSON.stringify(body) }),
+    },
+  );
+  const challenge = { opponentId: BOB, wager: 5, choice: 'paper' };
+  assert.equal((await request('', ALICE, 'POST', challenge)).status, 201);
+  assert.equal((await request('', ALICE, 'POST', challenge)).status, 409);
+  assert.equal((await request(`/${ALICE}`, BOB, 'DELETE')).status, 200);
+  assert.equal(harness.getGames().size, 0);
+  assert.equal(harness.balances.get(ALICE), 100);
+  assert.equal(harness.balances.get(BOB), 100);
+});

@@ -150,6 +150,51 @@
     </h1>
   </header>
 
+<aside id="rpsChallengeInbox" class="rps-inbox" aria-labelledby="rpsInboxTitle" hidden>
+  <div class="rps-inbox-heading">
+    <div>
+      <p class="rps-kicker">Game request</p>
+      <h2 id="rpsInboxTitle">RPS Challenges <span id="rpsInboxCount" class="rps-count">0</span></h2>
+    </div>
+    <button id="dismissRpsInbox" type="button" class="rps-icon-button" aria-label="Hide RPS challenges">×</button>
+  </div>
+  <div id="rpsChallengeList" class="rps-challenge-list"></div>
+  <p id="rpsInboxStatus" class="rps-status" role="status"></p>
+</aside>
+
+<dialog id="rpsChallengeDialog" class="rps-dialog" aria-labelledby="rpsDialogTitle">
+  <form id="rpsChallengeForm">
+    <input id="rpsOpponentId" type="hidden">
+    <p class="rps-kicker">Rock · Paper · Scissors</p>
+    <h2 id="rpsDialogTitle">Challenge a member</h2>
+    <p id="rpsChallengeRecipient" class="rps-dialog-recipient"></p>
+    <label for="rpsWager">Wager</label>
+    <div class="rps-wager-field">
+      <input id="rpsWager" type="number" min="1" step="1" inputmode="numeric" required>
+      <span>Volts</span>
+    </div>
+    <fieldset class="rps-choice-fieldset">
+      <legend>Lock in your move</legend>
+      <label><input type="radio" name="rpsChoice" value="rock" required><span>🪨 Rock</span></label>
+      <label><input type="radio" name="rpsChoice" value="paper"><span>📄 Paper</span></label>
+      <label><input type="radio" name="rpsChoice" value="scissors"><span>✂️ Scissors</span></label>
+    </fieldset>
+    <p id="rpsChallengeStatus" class="rps-status" role="status"></p>
+    <div class="rps-dialog-actions">
+      <button id="cancelRpsChallenge" type="button" class="chat-message-action">Cancel</button>
+      <button id="sendRpsChallenge" type="submit" class="btn">Send Challenge</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="rpsRevealDialog" class="rps-dialog rps-reveal-dialog" aria-labelledby="rpsRevealTitle">
+  <h2 id="rpsRevealTitle">RPS result</h2>
+  <div id="rpsSoloReveal"></div>
+  <form method="dialog" class="rps-dialog-actions">
+    <button class="chat-message-action" autofocus>Close</button>
+  </form>
+</dialog>
+
 <!-- Landing Page Section -->
 <div id="landingPage" class="content">
    <div class="buttons dashboard-nav">
@@ -499,6 +544,7 @@
       <p id="chatSubtitle" class="chat-subtitle">Catch up with the crew and share what you are working on.</p>
     </div>
     <div class="chat-heading-actions">
+      <button id="chatRpsChallengeButton" type="button" class="btn" hidden><span class="btn-icon-content"><i class="fa-solid fa-hand-fist" aria-hidden="true"></i><span>Challenge to RPS</span></span></button>
       <button id="chatLoungeButton" type="button" class="btn" hidden>Robo Lounge</button>
       <div class="chat-connection" role="status" aria-live="polite">
         <span class="chat-connection-dot" aria-hidden="true"></span>
@@ -506,6 +552,12 @@
       </div>
     </div>
   </div>
+  <details id="chatRpsArena" class="rps-arena">
+    <summary><span><i class="fa-solid fa-gamepad" aria-hidden="true"></i> Live RPS</span><span id="rpsArenaCount"></span></summary>
+    <div id="rpsArenaReveal"></div>
+    <div id="rpsArenaMatches" class="rps-arena-matches"></div>
+    <p id="rpsArenaStatus" class="rps-status" role="status"></p>
+  </details>
   <div class="chat-layout">
     <div class="chat-main">
       <details id="chatSearch" class="chat-search">
@@ -819,6 +871,7 @@
   <div class="profile-actions">
     <button id="editUserProfileButton" class="btn text-sm font-bold" style="display: none;"><span class="btn-icon-content"><i class="fa-solid fa-user-pen" aria-hidden="true"></i><span>Edit Profile</span></span></button>
     <button id="messageProfileButton" type="button" class="btn text-sm font-bold" hidden><span class="btn-icon-content"><i class="fa-solid fa-envelope" aria-hidden="true"></i><span>Message</span></span></button>
+    <button id="rpsProfileButton" type="button" class="btn text-sm font-bold" hidden><span class="btn-icon-content"><i class="fa-solid fa-hand-fist" aria-hidden="true"></i><span>Challenge to RPS</span></span></button>
     <button id="viewSolariansButton" class="btn text-sm font-bold"><span class="btn-icon-content"><i class="fa-solid fa-people-group" aria-hidden="true"></i><span>View All 0 Solarians</span></span></button>
     <button id="viewProfileInventoryButton" class="btn text-sm font-bold"><span class="btn-icon-content"><i class="fa-solid fa-box-open" aria-hidden="true"></i><span>View Inventory</span></span></button>
   </div>

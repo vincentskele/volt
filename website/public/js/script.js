@@ -4089,9 +4089,326 @@ const chatReportForm = document.getElementById('chatReportForm');
 const chatReportReason = document.getElementById('chatReportReason');
 const chatReportStatus = document.getElementById('chatReportStatus');
 const chatReportSubmit = document.getElementById('submitChatReport');
+const chatRpsChallengeButton = document.getElementById('chatRpsChallengeButton');
+const rpsInbox = document.getElementById('rpsChallengeInbox');
+const rpsInboxCount = document.getElementById('rpsInboxCount');
+const rpsChallengeList = document.getElementById('rpsChallengeList');
+const rpsInboxStatus = document.getElementById('rpsInboxStatus');
+const rpsArena = document.getElementById('chatRpsArena');
+const rpsArenaCount = document.getElementById('rpsArenaCount');
+const rpsArenaMatches = document.getElementById('rpsArenaMatches');
+const rpsArenaStatus = document.getElementById('rpsArenaStatus');
+const rpsArenaReveal = document.getElementById('rpsArenaReveal');
+const rpsRevealDialog = document.getElementById('rpsRevealDialog');
+const rpsSoloReveal = document.getElementById('rpsSoloReveal');
+const rpsChallengeDialog = document.getElementById('rpsChallengeDialog');
+const rpsChallengeForm = document.getElementById('rpsChallengeForm');
+const rpsOpponentId = document.getElementById('rpsOpponentId');
+const rpsWager = document.getElementById('rpsWager');
+const rpsChallengeRecipient = document.getElementById('rpsChallengeRecipient');
+const rpsChallengeStatus = document.getElementById('rpsChallengeStatus');
+const sendRpsChallengeButton = document.getElementById('sendRpsChallenge');
 let activeChatReport = null;
 let adminReportLoadVersion = 0;
+let rpsChallengeLoading = null;
+let rpsActionPending = false;
+let dismissedRpsInboxKey = '';
+let latestRpsInboxKey = null;
 const CHAT_AUTO_SCROLL_THRESHOLD = 48;
+const RPS_MOVES = [
+  ['rock', '🪨', 'Rock'],
+  ['paper', '📄', 'Paper'],
+  ['scissors', '✂️', 'Scissors'],
+];
+
+function openRpsChallengeDialog(member) {
+  const opponentId = String(member?.userID || '');
+  if (!canMessageMember(opponentId) || !rpsChallengeDialog) return;
+  const opponentName = member?.username || opponentId;
+  rpsChallengeForm.reset();
+  rpsOpponentId.value = opponentId;
+  rpsChallengeRecipient.textContent = `Challenge ${opponentName} and privately lock in your first move.`;
+  rpsChallengeStatus.textContent = '';
+  rpsChallengeDialog.showModal();
+  rpsWager.focus();
+}
+
+function formatRpsExpiry(expiresAt) {
+  const remainingMinutes = Math.max(1, Math.ceil((Number(expiresAt) - Date.now()) / 60000));
+  if (remainingMinutes < 60) return `${remainingMinutes}m left`;
+  const hours = Math.floor(remainingMinutes / 60);
+  const minutes = remainingMinutes % 60;
+  return `${hours}h${minutes ? ` ${minutes}m` : ''} left`;
+}
+
+function showRpsResult(message) {
+  showConfirmationPopup(escapeHtml(message));
+}
+
+function renderRpsReveal(container, round, serverTime) {
+  if (container.firstElementChild && container.dataset.roundId === (round?.id || '')) return;
+  container.dataset.roundId = round?.id || '';
+  const stage = document.createElement('div');
+  stage.className = 'rps-stage';
+  const status = document.createElement('p');
+  status.setAttribute('role', 'status');
+  if (!round) {
+    status.textContent = 'Challenge an online member, someone in the chat, or a DM partner.';
+    stage.append(status);
+    container.replaceChildren(stage);
+    return;
+  }
+
+  const players = document.createElement('div');
+  players.className = 'rps-stage-players';
+  function makeMove(name) {
+    const card = document.createElement('div');
+    card.className = 'rps-move';
+    const player = document.createElement('strong');
+    player.textContent = name;
+    const icon = document.createElement('span');
+    icon.className = 'rps-move-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = '🔒';
+    const label = document.createElement('span');
+    label.textContent = 'Locked in';
+    card.append(player, icon, label);
+    return { card, icon, label };
+  }
+  const you = makeMove('You');
+  const opponent = makeMove(round.opponentName || round.opponentId);
+  const countdown = document.createElement('span');
+  countdown.className = 'rps-countdown';
+  countdown.setAttribute('aria-hidden', 'true');
+  players.append(you.card, countdown, opponent.card);
+  stage.append(players, status);
+  container.replaceChildren(stage);
+
+  const revealAt = performance.now() + (round.revealAt - serverTime);
+  const animate = revealAt > performance.now() && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function tick() {
+    if (!stage.isConnected) return;
+    const remaining = revealAt - performance.now();
+    if (remaining > 0) {
+      countdown.textContent = String(Math.ceil(remaining / 1000));
+      setTimeout(tick, (remaining % 1000 || 1000) + 12);
+      return;
+    }
+    for (const [player, move] of [[you, round.yourMove], [opponent, round.theirMove]]) {
+      const [, icon, label] = RPS_MOVES.find(([value]) => value === move) || ['', '❔', 'Unknown'];
+      player.icon.textContent = icon;
+      player.label.textContent = label;
+    }
+    const winner = { win: you, loss: opponent }[round.outcome];
+    winner?.card.classList.add('is-winner');
+    countdown.textContent = 'VS';
+    const wager = `${round.wager} Volt${round.wager === 1 ? '' : 's'}`;
+    const outcome = { win: `You win ${wager}!`, loss: `You lose ${wager}.`, draw: 'Draw. No Volts exchanged.' };
+    const bonus = round.bonusAwarded ? ' +8 Volts daily bonus.' : '';
+    status.textContent = `You played ${you.label.textContent}. ${round.opponentName || round.opponentId} played ${opponent.label.textContent}. ${outcome[round.outcome]}${bonus}`;
+    if (animate) stage.classList.add('is-revealed');
+  }
+  status.textContent = 'Both moves are locked in. Revealing…';
+  tick();
+}
+
+function setRpsActionsDisabled(disabled) {
+  for (const list of [rpsChallengeList, rpsArenaMatches]) {
+    list.querySelectorAll('button').forEach((button) => { button.disabled = disabled; });
+  }
+}
+
+async function changeRpsChallenge(challenge, action, choice = null) {
+  if (rpsActionPending) return;
+  rpsActionPending = true;
+  setRpsActionsDisabled(true);
+  if (chatIsVisible()) rpsArena.open = true;
+  const status = rpsArenaIsVisible() ? rpsArenaStatus : rpsInboxStatus;
+  status.textContent = action === 'respond'
+    ? 'Revealing moves…'
+    : action === 'cancel' ? 'Cancelling challenge…' : 'Declining challenge…';
+  try {
+    const path = `/api/rps/challenges/${encodeURIComponent(challenge.opponentId)}`;
+    const url = action === 'respond' ? `${path}/respond` : `${path}?${new URLSearchParams({ roundId: challenge.id })}`;
+    const response = await fetch(url, {
+      method: action === 'respond' ? 'POST' : 'DELETE',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      ...(action === 'respond' && { body: JSON.stringify({ choice, roundId: challenge.id }) }),
+    });
+    const result = await parseResponsePayload(response);
+    if (!response.ok) throw new Error(result.message || 'Could not update the RPS challenge.');
+    status.textContent = '';
+    if (result.round && chatIsVisible()) {
+      rpsArena.open = true;
+      renderRpsReveal(rpsArenaReveal, result.round, result.serverTime);
+    } else if (result.round) {
+      renderRpsReveal(rpsSoloReveal, result.round, result.serverTime);
+      if (!rpsRevealDialog.open) rpsRevealDialog.showModal();
+    } else {
+      status.textContent = result.message;
+    }
+    await loadRpsChallenges(true);
+    if (action === 'respond') fetchVoltBalance();
+  } catch (error) {
+    status.textContent = error.message || 'Could not update the RPS challenge.';
+    await loadRpsChallenges(true);
+  } finally {
+    rpsActionPending = false;
+    setRpsActionsDisabled(false);
+  }
+}
+
+function renderRpsChallenges(challenges) {
+  const incoming = Array.isArray(challenges?.incoming) ? challenges.incoming : [];
+  const outgoing = Array.isArray(challenges?.outgoing) ? challenges.outgoing : [];
+  const active = [...incoming, ...outgoing];
+  const recent = challenges.recent?.[0];
+  if (!rpsArenaReveal.firstElementChild || recent) renderRpsReveal(rpsArenaReveal, recent, challenges.serverTime);
+  rpsArenaCount.textContent = incoming.length
+    ? `${incoming.length} incoming`
+    : outgoing.length ? `${outgoing.length} waiting` : recent ? 'Recent result' : '';
+  rpsInboxCount.textContent = String(incoming.length);
+  const key = JSON.stringify(active.map(({ id, opponentName, wager }) => [id, opponentName, wager]));
+  if (latestRpsInboxKey !== key) {
+    latestRpsInboxKey = key;
+    rpsChallengeList.replaceChildren(...active.map(makeRpsChallengeCard));
+    rpsArenaMatches.replaceChildren(...active.map(makeRpsChallengeCard));
+    setRpsActionsDisabled(rpsActionPending);
+  }
+  rpsInbox.hidden = rpsArenaIsVisible() || !active.length || dismissedRpsInboxKey === key;
+  if (recent && challenges.serverTime - recent.completedAt < 11000 && !rpsActionPending) {
+    // A round can finish on the other player's browser or in Discord.
+    if (rpsArenaReveal.dataset.balanceRound !== recent.id) {
+      rpsArenaReveal.dataset.balanceRound = recent.id;
+      void fetchVoltBalance();
+    }
+  }
+}
+
+function rpsArenaIsVisible() {
+  return chatIsVisible() && rpsArena.open;
+}
+
+function makeRpsChallengeCard(challenge) {
+  const incoming = challenge.direction === 'incoming';
+  const card = document.createElement('article');
+  card.className = incoming ? 'rps-challenge-card' : 'rps-challenge-card rps-challenge-outgoing';
+  const opponent = document.createElement('strong');
+  const name = challenge.opponentName || challenge.opponentId;
+  opponent.textContent = incoming ? name : `Waiting for ${name}`;
+  const meta = document.createElement('div');
+  meta.className = 'rps-challenge-meta';
+  const wager = document.createElement('span');
+  wager.textContent = `${challenge.wager} Volt${challenge.wager === 1 ? '' : 's'} wagered`;
+  const expiry = document.createElement('span');
+  expiry.textContent = formatRpsExpiry(challenge.expiresAt);
+  meta.append(wager, expiry);
+  card.append(opponent, meta);
+  const actions = document.createElement('div');
+  actions.className = 'rps-challenge-actions';
+
+  if (incoming) {
+    const choice = document.createElement('select');
+    choice.className = 'rps-response-choice';
+    choice.setAttribute('aria-label', `Your move against ${name}`);
+    choice.required = true;
+    choice.add(new Option('Choose your move', ''));
+    for (const [value, icon, label] of RPS_MOVES) choice.add(new Option(`${icon} ${label}`, value));
+    const decline = makeChatAction('Decline', () => changeRpsChallenge(challenge, 'decline'));
+    const play = makeChatAction('Play', () => {
+      if (choice.reportValidity()) void changeRpsChallenge(challenge, 'respond', choice.value);
+    });
+    play.classList.add('confirm-button');
+    actions.append(decline, play);
+    card.append(choice);
+  } else {
+    actions.append(makeChatAction('Cancel challenge', () => changeRpsChallenge(challenge, 'cancel')));
+  }
+  card.append(actions);
+  return card;
+}
+
+async function loadRpsChallenges(force = false) {
+  if (!isLoggedIn()) return;
+  if (rpsChallengeLoading) {
+    if (!force) return rpsChallengeLoading;
+    await rpsChallengeLoading;
+  }
+  const token = getAuthToken();
+  const request = refreshRpsChallenges(force, token);
+  rpsChallengeLoading = request;
+  try {
+    await request;
+  } finally {
+    if (rpsChallengeLoading === request) rpsChallengeLoading = null;
+  }
+}
+
+async function refreshRpsChallenges(force, token) {
+  try {
+    const response = await fetch('/api/rps/challenges', { headers: getAuthHeaders(), cache: 'no-store' });
+    const challenges = await parseResponsePayload(response);
+    if (token !== getAuthToken()) return;
+    if (!response.ok) throw new Error(challenges.message || 'Could not load RPS challenges.');
+    if (force) dismissedRpsInboxKey = '';
+    renderRpsChallenges(challenges);
+  } catch (error) {
+    console.error('Failed to load RPS challenges:', error);
+    if (rpsArenaIsVisible() && latestRpsInboxKey === null) {
+      rpsArenaStatus.textContent = 'Could not load RPS challenges. Retrying…';
+    }
+  }
+}
+
+rpsChallengeForm?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (sendRpsChallengeButton.disabled) return;
+  const choice = new FormData(rpsChallengeForm).get('rpsChoice');
+  sendRpsChallengeButton.disabled = true;
+  rpsChallengeStatus.textContent = 'Sending challenge…';
+  try {
+    const response = await fetch('/api/rps/challenges', {
+      method: 'POST',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        opponentId: rpsOpponentId.value,
+        wager: Number(rpsWager.value),
+        choice,
+      }),
+    });
+    const result = await parseResponsePayload(response);
+    if (!response.ok) throw new Error(result.message || 'Could not send the RPS challenge.');
+    rpsChallengeDialog.close();
+    if (chatIsVisible()) {
+      rpsArena.open = true;
+      rpsArenaStatus.textContent = result.message;
+    } else {
+      showRpsResult(result.message);
+    }
+    await loadRpsChallenges(true);
+  } catch (error) {
+    rpsChallengeStatus.textContent = error.message || 'Could not send the RPS challenge.';
+  } finally {
+    sendRpsChallengeButton.disabled = false;
+  }
+});
+document.getElementById('cancelRpsChallenge')?.addEventListener('click', () => rpsChallengeDialog?.close());
+document.getElementById('dismissRpsInbox')?.addEventListener('click', () => {
+  dismissedRpsInboxKey = latestRpsInboxKey;
+  rpsInbox.hidden = true;
+});
+chatRpsChallengeButton?.addEventListener('click', () => {
+  openRpsChallengeDialog({ userID: chatView.recipientId, username: document.getElementById('chatTitle')?.textContent });
+});
+rpsArena.addEventListener('toggle', () => void loadRpsChallenges());
+setInterval(() => {
+  if (document.visibilityState === 'visible' && chatIsVisible()) void loadRpsChallenges();
+}, 1000);
+setInterval(() => {
+  if (document.visibilityState === 'visible' && !chatIsVisible()) void loadRpsChallenges();
+}, 10000);
+window.addEventListener('focus', () => void loadRpsChallenges());
+loadRpsChallenges();
 
 function syncChatComposer() {
   if (!chatInput) return;
@@ -4185,6 +4502,7 @@ function openChatView(member = null, room = { id: 0, name: 'Robo Lounge' }) {
     ? 'Private conversation. Reporting a message shares your saved conversation with Volt admins.'
     : 'Catch up with the crew and share what you are working on.';
   document.getElementById('chatPresencePanel').hidden = Boolean(member);
+  if (chatRpsChallengeButton) chatRpsChallengeButton.hidden = !member;
   loungeButton.hidden = !member && room.id === 0;
   chatMessages.setAttribute('aria-label', member ? `Messages with ${recipientName}` : 'Chat messages');
   chatRows.replaceChildren();
@@ -4314,6 +4632,14 @@ function makeChatMessageRow(msg, view) {
   }
 
   header.appendChild(makeChatAction('Reply', () => setChatReply(view, msg, true)));
+  if (!isSelf && canMessageMember(String(msg.userID))) {
+    const challenge = makeChatAction('RPS', () => openRpsChallengeDialog({
+      userID: String(msg.userID),
+      username: displayName,
+    }));
+    challenge.setAttribute('aria-label', `Challenge ${displayName} to rock paper scissors`);
+    header.appendChild(challenge);
+  }
   if (view.recipientId && isSelf) {
     const receipt = document.createElement('span');
     receipt.className = 'chat-read-state';
@@ -5064,8 +5390,16 @@ async function loadChatPresence() {
     } else {
       online.forEach((u) => {
         const li = document.createElement('li');
-        li.textContent = u.username || u.userID;
-        li.title = `${u.username || u.userID} is online`;
+        const name = document.createElement('span');
+        name.className = 'rps-online-name';
+        name.textContent = u.username || u.userID;
+        li.title = `${name.textContent} is online`;
+        li.appendChild(name);
+        if (canMessageMember(String(u.userID))) {
+          const challenge = makeChatAction('RPS', () => openRpsChallengeDialog(u));
+          challenge.setAttribute('aria-label', `Challenge ${name.textContent} to rock paper scissors`);
+          li.appendChild(challenge);
+        }
         onlineList.appendChild(li);
       });
     }
@@ -6248,9 +6582,15 @@ let currentProfileUsername = null;
 let currentProfileRoutePath = null;
 let profileLoadVersion = 0;
 const messageProfileButton = document.getElementById('messageProfileButton');
+const rpsProfileButton = document.getElementById('rpsProfileButton');
 messageProfileButton?.addEventListener('click', () => {
   if (!messageProfileButton.hidden) {
     openChatView({ userID: currentProfileUserId, username: currentProfileUsername });
+  }
+});
+rpsProfileButton?.addEventListener('click', () => {
+  if (!rpsProfileButton.hidden) {
+    openRpsChallengeDialog({ userID: currentProfileUserId, username: currentProfileUsername });
   }
 });
 let currentInventoryRoutePath = null;
@@ -7334,6 +7674,7 @@ async function loadUserHoldingsFromUrl(fetchUrl, fallbackUserId = null, routePat
 
   const version = ++profileLoadVersion;
   if (messageProfileButton) messageProfileButton.hidden = true;
+  if (rpsProfileButton) rpsProfileButton.hidden = true;
   currentProfileUserId = fallbackUserId || null;
   currentProfileUsername = null;
   currentProfileRoutePath = routePath || (fallbackUserId ? encodeURIComponent(fallbackUserId) : null);
@@ -7393,6 +7734,7 @@ async function loadUserHoldingsFromUrl(fetchUrl, fallbackUserId = null, routePat
     void renderUserProfileProgression(resolvedUserId, version);
     syncEditProfileButtonVisibility();
     if (messageProfileButton) messageProfileButton.hidden = !canMessageMember(resolvedUserId);
+    if (rpsProfileButton) rpsProfileButton.hidden = !canMessageMember(resolvedUserId);
 
     renderUserHoldings(holder);
   } catch (error) {

@@ -17,6 +17,8 @@ const {
 } = require('../commands/giveaway/title-giveaway');
 const { initializeAnalytics } = require('../analytics');
 const { registerDirectMessages } = require('./direct-messages');
+const { registerRpsChallenges } = require('./rps-challenges');
+const { createRpsResults } = require('../utils/rpsResults');
 const { sendChatPage, ensureChatColumn } = require('./chat-pagination');
 const { resolveAnalyticsRange } = require('../analytics-range');
 const {
@@ -3467,6 +3469,16 @@ registerDirectMessages(app, {
   authenticate: authenticatePrivateChat,
   requireAdmin,
   findHolder: findHolderByDiscordId,
+});
+
+registerRpsChallenges(app, {
+  authenticate: authenticatePrivateChat,
+  getBalances: dbHelpers.getBalances,
+  updateWallet: dbHelpers.updateWallet,
+  findHolder: findHolderByDiscordId,
+  dbGet,
+  results: createRpsResults(dbHelpers.db),
+  announceResult: (channelId, content) => sendVoltBotMessage(channelId, { content }),
 });
 
 function dbRunWithChanges(sql, params = []) {
