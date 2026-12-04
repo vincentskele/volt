@@ -4083,6 +4083,11 @@ let chatRoomsRevision = 0;
 let canManageChatRooms = false;
 let chatRoomRenderKey = null;
 const chatConversationList = document.getElementById('chatConversationList');
+const chatNewDmForm = document.getElementById('chatNewDmForm');
+const chatNewDmInput = document.getElementById('chatNewDmInput');
+const chatNewDmResults = document.getElementById('chatNewDmResults');
+const chatNewDmStatus = document.getElementById('chatNewDmStatus');
+const chatCloseDmButton = document.getElementById('chatCloseDmButton');
 const chatActionStatus = document.getElementById('chatActionStatus');
 const chatReportDialog = document.getElementById('chatReportDialog');
 const chatReportForm = document.getElementById('chatReportForm');
@@ -4099,6 +4104,7 @@ const rpsArenaCount = document.getElementById('rpsArenaCount');
 const rpsArenaMatches = document.getElementById('rpsArenaMatches');
 const rpsArenaStatus = document.getElementById('rpsArenaStatus');
 const rpsArenaReveal = document.getElementById('rpsArenaReveal');
+const rpsArenaHistory = document.getElementById('rpsArenaHistory');
 const rpsRevealDialog = document.getElementById('rpsRevealDialog');
 const rpsSoloReveal = document.getElementById('rpsSoloReveal');
 const rpsChallengeDialog = document.getElementById('rpsChallengeDialog');
@@ -4114,6 +4120,9 @@ let rpsChallengeLoading = null;
 let rpsActionPending = false;
 let dismissedRpsInboxKey = '';
 let latestRpsInboxKey = null;
+let latestRpsHistoryRoundId = null;
+let dmMemberSearchVersion = 0;
+let dmMemberSearchTimer = null;
 const CHAT_AUTO_SCROLL_THRESHOLD = 48;
 const RPS_MOVES = [
   ['rock', '🪨', 'Rock'],
@@ -4143,6 +4152,132 @@ function formatRpsExpiry(expiresAt) {
 
 function showRpsResult(message) {
   showConfirmationPopup(escapeHtml(message));
+}
+
+function playRpsResultEffect(stage, outcome, bonusAwarded = false) {
+  if (!stage || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+
+  stage.classList.add(`is-${outcome}`);
+  if (bonusAwarded) stage.classList.add('is-bonus');
+
+  const effect = document.createElement('div');
+  effect.className = `rps-result-effect rps-result-effect-${outcome}`;
+  effect.setAttribute('aria-hidden', 'true');
+
+  const particleCount = outcome === 'win' ? (bonusAwarded ? 42 : 30) : outcome === 'draw' ? 12 : 0;
+  const colors = ['#ffbd78', '#72dba5', '#79b8ff', '#f08b93', '#f7e38d', '#c59cff'];
+  for (let index = 0; index < particleCount; index += 1) {
+    const particle = document.createElement('i');
+    particle.className = outcome === 'draw' ? 'rps-spark' : 'rps-confetti';
+    particle.style.setProperty('--rps-particle-angle', `${(360 / particleCount) * index}deg`);
+    particle.style.setProperty('--rps-particle-color', colors[index % colors.length]);
+    particle.style.setProperty('--rps-particle-left', `${8 + ((index * 37) % 84)}%`);
+    particle.style.setProperty('--rps-particle-delay', `${(index % 8) * 34}ms`);
+    particle.style.setProperty('--rps-particle-drift', `${((index * 29) % 120) - 60}px`);
+    effect.append(particle);
+  }
+
+  if (particleCount) stage.append(effect);
+  window.setTimeout(() => effect.remove(), bonusAwarded ? 2800 : 2300);
+}
+
+function rpsMoveLabel(move) {
+  const [, icon, label] = RPS_MOVES.find(([value]) => value === move) || ['', '❔', 'Unknown'];
+  return `${icon} ${label}`;
+}
+
+function formatRpsResultTime(completedAt) {
+  const date = new Date(Number(completedAt));
+  return Number.isNaN(date.getTime()) ? 'Unknown time' : date.toLocaleString();
+}
+
+function makeRpsHistoryRow(match, perspectiveUserId = null) {
+  const row = document.createElement('article');
+  row.className = 'rps-history-row';
+  const summary = document.createElement('div');
+  summary.className = 'rps-history-match';
+  const meta = document.createElement('div');
+  meta.className = 'rps-history-meta';
+  const time = document.createElement('time');
+  time.className = 'rps-history-time';
+  const completedDate = new Date(Number(match.completedAt));
+  if (!Number.isNaN(completedDate.getTime())) time.dateTime = completedDate.toISOString();
+  time.textContent = formatRpsResultTime(match.completedAt);
+
+  if (perspectiveUserId) {
+    const outcome = match.outcome === 'win' ? 'Win' : match.outcome === 'loss' ? 'Loss' : 'Draw';
+    row.classList.add(`is-${match.outcome}`);
+    const label = document.createElement('span');
+    label.className = 'rps-history-outcome';
+    label.textContent = outcome;
+    summary.append(label, ` vs ${match.opponentName || match.opponentId}`);
+    meta.textContent = `${rpsMoveLabel(match.yourMove)} vs ${rpsMoveLabel(match.theirMove)} · ${match.wager} Volt${match.wager === 1 ? '' : 's'}`;
+  } else {
+    const draw = !match.winnerId;
+    const winnerName = match.winnerId === match.challengerId ? match.challengerName : match.opponentName;
+    row.classList.add(draw ? 'is-draw' : 'is-win');
+    summary.textContent = draw
+      ? `${match.challengerName} drew with ${match.opponentName}`
+      : `${winnerName} defeated ${match.winnerId === match.challengerId ? match.opponentName : match.challengerName}`;
+    meta.textContent = `${rpsMoveLabel(match.challengerMove)} vs ${rpsMoveLabel(match.opponentMove)} · ${match.wager} Volt${match.wager === 1 ? '' : 's'}`;
+  }
+  row.append(summary, time, meta);
+  return row;
+}
+
+async function loadCommunityRpsHistory() {
+  if (!rpsArenaHistory || !isLoggedIn()) return;
+  try {
+    const response = await fetch('/api/rps/challenges/history', { headers: getAuthHeaders(), cache: 'no-store' });
+    const result = await parseResponsePayload(response);
+    if (!response.ok) throw new Error(result.message || 'Could not load match history.');
+    const matches = Array.isArray(result.matches) ? result.matches : [];
+    rpsArenaHistory.replaceChildren(...(matches.length
+      ? matches.map((match) => makeRpsHistoryRow(match))
+      : [Object.assign(document.createElement('p'), { className: 'rps-history-empty', textContent: 'No completed RPS matches yet.' })]));
+  } catch (error) {
+    rpsArenaHistory.replaceChildren(Object.assign(document.createElement('p'), {
+      className: 'rps-history-empty',
+      textContent: error.message || 'Could not load match history.',
+    }));
+  }
+}
+
+function resetUserProfileRps() {
+  const section = document.getElementById('userProfileRps');
+  if (section) section.hidden = true;
+}
+
+async function loadUserProfileRps(userId, expectedVersion) {
+  const section = document.getElementById('userProfileRps');
+  const history = document.getElementById('userProfileRpsHistory');
+  if (!section || !history || !userId) return;
+  section.hidden = false;
+  history.replaceChildren(Object.assign(document.createElement('p'), {
+    className: 'rps-history-empty', textContent: 'Loading RPS record…',
+  }));
+  try {
+    const response = await fetch(`/api/rps/challenges/history?${new URLSearchParams({ userId })}`, {
+      headers: getAuthHeaders(), cache: 'no-store',
+    });
+    const result = await parseResponsePayload(response);
+    if (!response.ok) throw new Error(result.message || 'Could not load RPS record.');
+    if (expectedVersion !== profileLoadVersion || String(userId) !== String(currentProfileUserId)) return;
+    const stats = result.stats || {};
+    document.getElementById('userProfileRpsWins').textContent = String(stats.wins || 0);
+    document.getElementById('userProfileRpsLosses').textContent = String(stats.losses || 0);
+    document.getElementById('userProfileRpsDraws').textContent = String(stats.draws || 0);
+    document.getElementById('userProfileRpsPlayed').textContent = `${stats.played || 0} match${stats.played === 1 ? '' : 'es'} played`;
+    const matches = Array.isArray(result.matches) ? result.matches : [];
+    history.replaceChildren(...(matches.length
+      ? matches.map((match) => makeRpsHistoryRow(match, userId))
+      : [Object.assign(document.createElement('p'), { className: 'rps-history-empty', textContent: 'No completed RPS matches yet.' })]));
+  } catch (error) {
+    if (expectedVersion !== profileLoadVersion) return;
+    history.replaceChildren(Object.assign(document.createElement('p'), {
+      className: 'rps-history-empty', textContent: error.message || 'Could not load RPS record.',
+    }));
+  }
 }
 
 function renderRpsReveal(container, round, serverTime) {
@@ -4206,7 +4341,10 @@ function renderRpsReveal(container, round, serverTime) {
     const outcome = { win: `You win ${wager}!`, loss: `You lose ${wager}.`, draw: 'Draw. No Volts exchanged.' };
     const bonus = round.bonusAwarded ? ' +8 Volts daily bonus.' : '';
     status.textContent = `You played ${you.label.textContent}. ${round.opponentName || round.opponentId} played ${opponent.label.textContent}. ${outcome[round.outcome]}${bonus}`;
-    if (animate) stage.classList.add('is-revealed');
+    if (animate) {
+      stage.classList.add('is-revealed');
+      playRpsResultEffect(stage, round.outcome, round.bonusAwarded);
+    }
   }
   status.textContent = 'Both moves are locked in. Revealing…';
   tick();
@@ -4263,6 +4401,10 @@ function renderRpsChallenges(challenges) {
   const outgoing = Array.isArray(challenges?.outgoing) ? challenges.outgoing : [];
   const active = [...incoming, ...outgoing];
   const recent = challenges.recent?.[0];
+  if (recent?.id && latestRpsHistoryRoundId !== recent.id) {
+    latestRpsHistoryRoundId = recent.id;
+    if (rpsArenaIsVisible()) void loadCommunityRpsHistory();
+  }
   if (!rpsArenaReveal.firstElementChild || recent) renderRpsReveal(rpsArenaReveal, recent, challenges.serverTime);
   rpsArenaCount.textContent = incoming.length
     ? `${incoming.length} incoming`
@@ -4400,7 +4542,10 @@ document.getElementById('dismissRpsInbox')?.addEventListener('click', () => {
 chatRpsChallengeButton?.addEventListener('click', () => {
   openRpsChallengeDialog({ userID: chatView.recipientId, username: document.getElementById('chatTitle')?.textContent });
 });
-rpsArena.addEventListener('toggle', () => void loadRpsChallenges());
+rpsArena.addEventListener('toggle', () => {
+  void loadRpsChallenges();
+  if (rpsArena.open) void loadCommunityRpsHistory();
+});
 setInterval(() => {
   if (document.visibilityState === 'visible' && chatIsVisible()) void loadRpsChallenges();
 }, 1000);
@@ -4465,6 +4610,12 @@ chatMessages?.addEventListener('scroll', () => {
   }
 }, { passive: true });
 document.getElementById('chatLoungeButton')?.addEventListener('click', () => openChatView());
+chatCloseDmButton?.addEventListener('click', () => {
+  if (chatView.recipientId) closeDirectConversation({
+    userID: chatView.recipientId,
+    username: chatView.recipientName,
+  }, chatCloseDmButton);
+});
 document.getElementById('cancelChatReport')?.addEventListener('click', () => chatReportDialog.close());
 chatReportDialog?.addEventListener('cancel', (event) => {
   if (chatReportSubmit.disabled) event.preventDefault();
@@ -4488,7 +4639,7 @@ function openChatView(member = null, room = { id: 0, name: 'Robo Lounge' }) {
   const view = {
     key: recipientId ? `dm:${recipientId}` : `room:${room.id}`,
     room,
-    recipientId, canRemove: false, rows: new Map(), unseen: new Set(),
+    recipientId, recipientName, canRemove: false, rows: new Map(), unseen: new Set(),
     latestId: 0, before: null, changeCursor: null, loading: null,
     historyLoading: false, historyError: false,
     readThrough: 0, peerReadThrough: 0, pendingReceipts: new Map(),
@@ -4503,6 +4654,7 @@ function openChatView(member = null, room = { id: 0, name: 'Robo Lounge' }) {
     : 'Catch up with the crew and share what you are working on.';
   document.getElementById('chatPresencePanel').hidden = Boolean(member);
   if (chatRpsChallengeButton) chatRpsChallengeButton.hidden = !member;
+  if (chatCloseDmButton) chatCloseDmButton.hidden = !member;
   loungeButton.hidden = !member && room.id === 0;
   chatMessages.setAttribute('aria-label', member ? `Messages with ${recipientName}` : 'Chat messages');
   chatRows.replaceChildren();
@@ -4633,12 +4785,17 @@ function makeChatMessageRow(msg, view) {
 
   header.appendChild(makeChatAction('Reply', () => setChatReply(view, msg, true)));
   if (!isSelf && canMessageMember(String(msg.userID))) {
+    const directMessage = makeChatAction('Message', () => openChatView({
+      userID: String(msg.userID),
+      username: displayName,
+    }));
+    directMessage.setAttribute('aria-label', `Direct message ${displayName}`);
     const challenge = makeChatAction('RPS', () => openRpsChallengeDialog({
       userID: String(msg.userID),
       username: displayName,
     }));
     challenge.setAttribute('aria-label', `Challenge ${displayName} to rock paper scissors`);
-    header.appendChild(challenge);
+    header.append(directMessage, challenge);
   }
   if (view.recipientId && isSelf) {
     const receipt = document.createElement('span');
@@ -5214,7 +5371,7 @@ async function sendChatMessage() {
 }
 
 function updateActiveConversation() {
-  chatConversationList?.querySelectorAll('button').forEach((button) => {
+  chatConversationList?.querySelectorAll('[data-recipient-id]').forEach((button) => {
     button.setAttribute('aria-current', String(button.dataset.recipientId === chatView.recipientId));
   });
 }
@@ -5227,8 +5384,10 @@ function renderDirectConversations(conversations) {
 
   chatConversationList.replaceChildren(...conversations.map((member) => {
     const row = document.createElement('li');
+    row.className = 'chat-conversation-row';
     const button = document.createElement('button');
     button.type = 'button';
+    button.className = 'chat-conversation-open';
     button.dataset.recipientId = member.userID;
     button.textContent = member.username || member.userID;
     if (member.unreadCount) {
@@ -5239,11 +5398,97 @@ function renderDirectConversations(conversations) {
       button.appendChild(badge);
     }
     button.addEventListener('click', () => openChatView(member));
-    row.appendChild(button);
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'chat-conversation-close';
+    close.setAttribute('aria-label', `Close direct message with ${member.username || member.userID}`);
+    close.title = 'Close DM';
+    close.innerHTML = '<i class="fa-solid fa-xmark" aria-hidden="true"></i>';
+    close.addEventListener('click', () => closeDirectConversation(member, close));
+    row.append(button, close);
     return row;
   }));
   updateActiveConversation();
 }
+
+async function closeDirectConversation(member, button) {
+  const recipientId = String(member?.userID || '');
+  if (!canMessageMember(recipientId) || button.disabled) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/chat/direct/${encodeURIComponent(recipientId)}`, {
+      method: 'DELETE',
+      headers: getAuthHeaders(),
+    });
+    const result = await parseResponsePayload(response);
+    if (!response.ok && response.status !== 404) {
+      throw new Error(result.message || 'Could not close this DM.');
+    }
+    inboxRenderKey = null;
+    if (chatView.recipientId === recipientId) openChatView();
+    await loadDirectConversations();
+    chatActionStatus.textContent = `Closed DM with ${member.username || recipientId}. Your message history was kept.`;
+  } catch (error) {
+    chatActionStatus.textContent = error.message || 'Could not close this DM.';
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderDmMemberResults(members) {
+  chatNewDmResults.hidden = false;
+  chatNewDmResults.replaceChildren(...members.map((member) => {
+    const row = document.createElement('li');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = member.username || member.userID;
+    button.addEventListener('click', () => {
+      chatNewDmForm.reset();
+      chatNewDmResults.hidden = true;
+      chatNewDmStatus.textContent = '';
+      openChatView(member);
+    });
+    row.appendChild(button);
+    return row;
+  }));
+  chatNewDmStatus.textContent = members.length ? `${members.length} member${members.length === 1 ? '' : 's'} found.` : 'No matching members.';
+}
+
+async function searchDmMembers() {
+  const query = chatNewDmInput.value.trim();
+  const version = ++dmMemberSearchVersion;
+  if (query.length < 2) {
+    chatNewDmResults.hidden = true;
+    chatNewDmResults.replaceChildren();
+    chatNewDmStatus.textContent = query ? 'Enter at least 2 characters.' : '';
+    return;
+  }
+  chatNewDmStatus.textContent = 'Finding members…';
+  try {
+    const response = await fetch(`/api/chat/direct/members?${new URLSearchParams({ q: query })}`, {
+      headers: getAuthHeaders(),
+      cache: 'no-store',
+    });
+    const result = await parseResponsePayload(response);
+    if (version !== dmMemberSearchVersion) return;
+    if (!response.ok) throw new Error(result.message || 'Could not find members.');
+    renderDmMemberResults(result);
+  } catch (error) {
+    if (version !== dmMemberSearchVersion) return;
+    chatNewDmResults.hidden = true;
+    chatNewDmStatus.textContent = error.message || 'Could not find members.';
+  }
+}
+
+chatNewDmForm?.addEventListener('submit', (event) => {
+  event.preventDefault();
+  clearTimeout(dmMemberSearchTimer);
+  searchDmMembers();
+});
+chatNewDmInput?.addEventListener('input', () => {
+  clearTimeout(dmMemberSearchTimer);
+  dmMemberSearchTimer = setTimeout(searchDmMembers, 250);
+});
 
 function renderChatRooms() {
   const activeRoom = chatView.recipientId ? null : chatView.room?.id;
@@ -5396,9 +5641,11 @@ async function loadChatPresence() {
         li.title = `${name.textContent} is online`;
         li.appendChild(name);
         if (canMessageMember(String(u.userID))) {
+          const directMessage = makeChatAction('Message', () => openChatView(u));
+          directMessage.setAttribute('aria-label', `Direct message ${name.textContent}`);
           const challenge = makeChatAction('RPS', () => openRpsChallengeDialog(u));
           challenge.setAttribute('aria-label', `Challenge ${name.textContent} to rock paper scissors`);
-          li.appendChild(challenge);
+          li.append(directMessage, challenge);
         }
         onlineList.appendChild(li);
       });
@@ -7679,6 +7926,7 @@ async function loadUserHoldingsFromUrl(fetchUrl, fallbackUserId = null, routePat
   currentProfileUsername = null;
   currentProfileRoutePath = routePath || (fallbackUserId ? encodeURIComponent(fallbackUserId) : null);
   renderUserProfileDetails(null);
+  resetUserProfileRps();
   syncEditProfileButtonVisibility();
 
   grid.innerHTML = '<div class="empty-state">Loading holdings...</div>';
@@ -7732,6 +7980,7 @@ async function loadUserHoldingsFromUrl(fetchUrl, fallbackUserId = null, routePat
     hydrateUserAvatar(resolvedUserId, profileAvatar, profileTag);
     renderUserProfileDetails(holder);
     void renderUserProfileProgression(resolvedUserId, version);
+    void loadUserProfileRps(resolvedUserId, version);
     syncEditProfileButtonVisibility();
     if (messageProfileButton) messageProfileButton.hidden = !canMessageMember(resolvedUserId);
     if (rpsProfileButton) rpsProfileButton.hidden = !canMessageMember(resolvedUserId);

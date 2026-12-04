@@ -24,6 +24,12 @@ function registerDirectMessages(app, { db, dbAll, dbGet, dbRun, dbRunWithChanges
         through_id INTEGER NOT NULL,
         PRIMARY KEY (reader_id, peer_id)
       );
+      CREATE TABLE IF NOT EXISTS direct_message_closures (
+        owner_id TEXT NOT NULL,
+        peer_id TEXT NOT NULL,
+        through_id INTEGER NOT NULL,
+        PRIMARY KEY (owner_id, peer_id)
+      );
       CREATE TABLE IF NOT EXISTS direct_message_reports (
         message_id INTEGER PRIMARY KEY REFERENCES direct_messages(id),
         reason TEXT NOT NULL,
@@ -109,12 +115,39 @@ function registerDirectMessages(app, { db, dbAll, dbGet, dbRun, dbRunWithChanges
         JOIN direct_messages m ON m.id = latest.message_id
         LEFT JOIN economy e ON e.userID = latest.peer_id
         LEFT JOIN direct_message_reads reads ON reads.reader_id = ? AND reads.peer_id = latest.peer_id
+        LEFT JOIN direct_message_closures closed ON closed.owner_id = ? AND closed.peer_id = latest.peer_id
+        WHERE latest.message_id > COALESCE(closed.through_id, 0)
         ORDER BY m.id DESC
-      `, [userId, userId, userId, userId]);
+      `, [userId, userId, userId, userId, userId]);
       return res.json(conversations);
     } catch (error) {
       console.error('Failed to load direct conversations:', error);
       return res.status(500).json({ message: 'Could not load conversations.' });
+    }
+  });
+
+  app.get(`${base}/members`, async (req, res) => {
+    const userId = String(req.user.userId);
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (query.length < 2 || query.length > 100) {
+      return res.status(400).json({ message: 'Enter at least 2 characters to find a member.' });
+    }
+
+    try {
+      const escaped = query.replace(/[\\%_]/g, '\\$&');
+      const members = await dbAll(`
+        SELECT userID, username FROM economy
+        WHERE userID <> ? AND username IS NOT NULL AND username <> ''
+          AND (username LIKE ? ESCAPE '\\' COLLATE NOCASE OR userID = ?)
+        ORDER BY CASE WHEN username = ? COLLATE NOCASE THEN 0
+                      WHEN username LIKE ? ESCAPE '\\' COLLATE NOCASE THEN 1 ELSE 2 END,
+                 username COLLATE NOCASE
+        LIMIT 12
+      `, [userId, `%${escaped}%`, query, query, `${escaped}%`]);
+      return res.json(members);
+    } catch (error) {
+      console.error('Failed to find direct message members:', error);
+      return res.status(500).json({ message: 'Could not find members.' });
     }
   });
 
@@ -235,6 +268,24 @@ function registerDirectMessages(app, { db, dbAll, dbGet, dbRun, dbRunWithChanges
   }
 
   const thread = `${base}/:recipientId`;
+  app.delete(thread, validateRecipient, async (req, res) => {
+    const userId = String(req.user.userId);
+    const { recipientId } = req.params;
+    try {
+      const result = await dbRunWithChanges(`
+        INSERT INTO direct_message_closures (owner_id, peer_id, through_id)
+        SELECT ?, ?, MAX(id) FROM direct_messages
+        WHERE (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)
+        HAVING MAX(id) IS NOT NULL
+        ON CONFLICT(owner_id, peer_id) DO UPDATE SET through_id = excluded.through_id
+      `, [userId, recipientId, userId, recipientId, recipientId, userId]);
+      return result.changes ? res.json({ success: true }) : res.status(404).json({ message: 'Conversation unavailable.' });
+    } catch (error) {
+      console.error('Failed to close direct conversation:', error);
+      return res.status(500).json({ message: 'Could not close this conversation.' });
+    }
+  });
+
   app.get(thread, validateRecipient, async (req, res) => {
     const userId = String(req.user.userId);
     const { recipientId } = req.params;
@@ -338,6 +389,7 @@ function registerDirectMessages(app, { db, dbAll, dbGet, dbRun, dbRunWithChanges
       `, [userId, req.user.username || userId, recipientId, recipient.username || recipientId, message, replyTo,
         replyTo, replyTo, userId, recipientId, recipientId, userId]);
       if (!result.changes) return res.status(404).json({ message: 'The message you are replying to is unavailable.' });
+      await dbRun('DELETE FROM direct_message_closures WHERE owner_id = ? AND peer_id = ?', [userId, recipientId]);
       return res.status(201).json({ success: true });
     } catch (error) {
       console.error('Failed to send direct message:', error);

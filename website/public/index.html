@@ -545,6 +545,7 @@
     </div>
     <div class="chat-heading-actions">
       <button id="chatRpsChallengeButton" type="button" class="btn" hidden><span class="btn-icon-content"><i class="fa-solid fa-hand-fist" aria-hidden="true"></i><span>Challenge to RPS</span></span></button>
+      <button id="chatCloseDmButton" type="button" class="btn" hidden><span class="btn-icon-content"><i class="fa-solid fa-xmark" aria-hidden="true"></i><span>Close DM</span></span></button>
       <button id="chatLoungeButton" type="button" class="btn" hidden>Robo Lounge</button>
       <div class="chat-connection" role="status" aria-live="polite">
         <span class="chat-connection-dot" aria-hidden="true"></span>
@@ -557,6 +558,12 @@
     <div id="rpsArenaReveal"></div>
     <div id="rpsArenaMatches" class="rps-arena-matches"></div>
     <p id="rpsArenaStatus" class="rps-status" role="status"></p>
+    <section class="rps-history-section" aria-labelledby="rpsArenaHistoryTitle">
+      <h3 id="rpsArenaHistoryTitle">Recent match results</h3>
+      <div id="rpsArenaHistory" class="rps-history-list">
+        <p class="rps-history-empty">Open the arena to load match history.</p>
+      </div>
+    </section>
   </details>
   <div class="chat-layout">
     <div class="chat-main">
@@ -619,6 +626,13 @@
       </div>
       <div class="chat-inbox">
         <h3>Direct messages</h3>
+        <form id="chatNewDmForm" class="chat-new-dm-form" autocomplete="off">
+          <label class="sr-only" for="chatNewDmInput">Find a member to message</label>
+          <input id="chatNewDmInput" type="search" minlength="2" maxlength="100" placeholder="Find a member…" aria-describedby="chatNewDmStatus" required>
+          <button class="chat-message-action" type="submit">Find</button>
+        </form>
+        <p id="chatNewDmStatus" class="chat-new-dm-status" role="status"></p>
+        <ul id="chatNewDmResults" class="chat-list chat-dm-results" hidden></ul>
         <ul id="chatConversationList" class="chat-list chat-conversation-list">
           <li class="chat-inbox-state">Loading conversations…</li>
         </ul>
@@ -875,6 +889,18 @@
     <button id="viewSolariansButton" class="btn text-sm font-bold"><span class="btn-icon-content"><i class="fa-solid fa-people-group" aria-hidden="true"></i><span>View All 0 Solarians</span></span></button>
     <button id="viewProfileInventoryButton" class="btn text-sm font-bold"><span class="btn-icon-content"><i class="fa-solid fa-box-open" aria-hidden="true"></i><span>View Inventory</span></span></button>
   </div>
+  <section id="userProfileRps" class="profile-rps-section" aria-labelledby="userProfileRpsTitle" hidden>
+    <div class="profile-rps-heading">
+      <h3 id="userProfileRpsTitle">RPS Record</h3>
+      <span id="userProfileRpsPlayed" class="muted"></span>
+    </div>
+    <div class="profile-rps-stats" aria-label="Rock paper scissors record">
+      <div class="profile-rps-stat profile-rps-win"><strong id="userProfileRpsWins">0</strong><span>Wins</span></div>
+      <div class="profile-rps-stat profile-rps-loss"><strong id="userProfileRpsLosses">0</strong><span>Losses</span></div>
+      <div class="profile-rps-stat"><strong id="userProfileRpsDraws">0</strong><span>Draws</span></div>
+    </div>
+    <div id="userProfileRpsHistory" class="rps-history-list"></div>
+  </section>
   <div id="userHoldingsGrid" class="holdings-section-list"></div>
 
   <div id="solarianMosaic" class="solarian-mosaic mosaic-hidden">

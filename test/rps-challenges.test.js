@@ -101,6 +101,23 @@ test('web members can send, discover, and resolve an RPS challenge', async (t) =
   assert.deepEqual([bob.recent[0].yourMove, bob.recent[0].theirMove, bob.recent[0].outcome],
     ['scissors', 'rock', 'loss']);
   assert.deepEqual(spectator.recent, []);
+
+  const communityHistory = await (await request('/history', ALICE)).json();
+  assert.equal(communityHistory.matches.length, 1);
+  assert.deepEqual({
+    challengerName: communityHistory.matches[0].challengerName,
+    opponentName: communityHistory.matches[0].opponentName,
+    winnerId: communityHistory.matches[0].winnerId,
+  }, { challengerName: 'Alice', opponentName: 'Bob', winnerId: ALICE });
+
+  const aliceHistory = await (await request(`/history?userId=${ALICE}`, BOB)).json();
+  assert.deepEqual(aliceHistory.stats, { played: 1, wins: 1, losses: 0, draws: 0 });
+  assert.deepEqual(
+    [aliceHistory.matches[0].opponentName, aliceHistory.matches[0].outcome],
+    ['Bob', 'win'],
+  );
+  const bobHistory = await (await request(`/history?userId=${BOB}`, ALICE)).json();
+  assert.deepEqual(bobHistory.stats, { played: 1, wins: 0, losses: 1, draws: 0 });
 });
 
 test('RPS challenge validation prevents duplicates and supports declining', async (t) => {
@@ -124,4 +141,32 @@ test('RPS challenge validation prevents duplicates and supports declining', asyn
   assert.equal(harness.getGames().size, 0);
   assert.equal(harness.balances.get(ALICE), 100);
   assert.equal(harness.balances.get(BOB), 100);
+});
+
+test('RPS result storage migrates existing matches and keeps all-time stats', async (t) => {
+  const db = new sqlite3.Database(':memory:');
+  t.after(() => promisify(db.close).call(db));
+  await promisify(db.exec).call(db, `
+    CREATE TABLE rps_results (
+      id TEXT PRIMARY KEY,
+      challenger_id TEXT NOT NULL,
+      opponent_id TEXT NOT NULL,
+      completed_at INTEGER NOT NULL,
+      result TEXT NOT NULL
+    );
+  `);
+  const legacy = {
+    id: 'legacy-round', challengerId: ALICE, opponentId: BOB,
+    challengerChoice: 'paper', opponentChoice: 'rock', winnerId: ALICE,
+    wager: 5, completedAt: Date.now() - (30 * 24 * 60 * 60 * 1000),
+  };
+  await promisify(db.run).call(db,
+    'INSERT INTO rps_results (id, challenger_id, opponent_id, completed_at, result) VALUES (?, ?, ?, ?, ?)',
+    [legacy.id, ALICE, BOB, legacy.completedAt, JSON.stringify(legacy)]);
+
+  const results = createRpsResults(db);
+  assert.deepEqual(await results.stats(ALICE), { played: 1, wins: 1, losses: 0, draws: 0 });
+  assert.equal((await results.history(ALICE))[0].id, 'legacy-round');
+  await results.record({ ...legacy, id: 'new-draw', winnerId: null, completedAt: Date.now() });
+  assert.deepEqual(await results.stats(ALICE), { played: 2, wins: 1, losses: 0, draws: 1 });
 });

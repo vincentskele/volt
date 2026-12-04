@@ -108,6 +108,25 @@ function registerRpsChallenges(app, {
     };
   }
 
+  async function presentCommunityResult(result) {
+    const [challenger, opponent] = await Promise.all([
+      findMember(String(result.challengerId)),
+      findMember(String(result.opponentId)),
+    ]);
+    return {
+      id: result.id,
+      challengerId: String(result.challengerId),
+      challengerName: challenger?.username || String(result.challengerId),
+      opponentId: String(result.opponentId),
+      opponentName: opponent?.username || String(result.opponentId),
+      challengerMove: result.challengerChoice,
+      opponentMove: result.opponentChoice,
+      winnerId: result.winnerId ? String(result.winnerId) : null,
+      wager: Number(result.wager) || 0,
+      completedAt: Number(result.completedAt),
+    };
+  }
+
   app.get(base, async (req, res) => {
     const userId = String(req.user.userId);
     try {
@@ -130,6 +149,27 @@ function registerRpsChallenges(app, {
     } catch (error) {
       console.error('Failed to load RPS challenges:', error);
       return res.status(500).json({ message: 'Could not load RPS challenges.' });
+    }
+  });
+
+  app.get(`${base}/history`, async (req, res) => {
+    const requestedUserId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+    if (requestedUserId && !DISCORD_USER_ID.test(requestedUserId)) {
+      return res.status(400).json({ message: 'Choose a valid member.' });
+    }
+    try {
+      const history = results ? await results.history(requestedUserId || null, 50) : [];
+      if (requestedUserId) {
+        const [matches, stats] = await Promise.all([
+          Promise.all(history.map((result) => presentResult(result, requestedUserId))),
+          results ? results.stats(requestedUserId) : { played: 0, wins: 0, losses: 0, draws: 0 },
+        ]);
+        return res.json({ userId: requestedUserId, stats, matches });
+      }
+      return res.json({ matches: await Promise.all(history.map(presentCommunityResult)) });
+    } catch (error) {
+      console.error('Failed to load RPS history:', error);
+      return res.status(500).json({ message: 'Could not load RPS history.' });
     }
   });
 

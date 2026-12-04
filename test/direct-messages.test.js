@@ -145,6 +145,11 @@ test('admins can page through the two-way history shared with a new report', asy
 
   await dbRun('INSERT INTO economy (userID, username) VALUES (?, ?), (?, ?)',
     [sender, 'Sender', reporter, 'Reporter']);
+  assert.equal((await request('/members?q=R', sender)).status, 400);
+  assert.deepEqual(await (await request('/members?q=port', sender)).json(), [
+    { userID: reporter, username: 'Reporter' },
+  ]);
+  assert.deepEqual(await (await request('/members?q=Sender', sender)).json(), []);
   const search = (thread, user, q) => request(`${thread}?${new URLSearchParams({ q })}`, user);
   assert.deepEqual((await (await search(senderThread, sender, 'unrelated')).json()).messages, []);
   assert.deepEqual((await (await search(senderThread, sender, 'new message 50')).json()).messages.map(({ id }) => id), [107]);
@@ -170,4 +175,16 @@ test('admins can page through the two-way history shared with a new report', asy
   const hiddenQuote = (await (await search(reporterThread, reporter, 'a direct reply')).json()).messages[0];
   assert.equal(hiddenQuote.replyTo, 107);
   assert.equal(hiddenQuote.replyMessage, null);
+
+  const conversationPeers = async (user) => (await (await request('', user)).json()).map(({ userID }) => userID);
+  assert.ok((await conversationPeers(sender)).includes(reporter));
+  assert.equal((await request(senderThread, sender, 'DELETE')).status, 200);
+  assert.ok(!(await conversationPeers(sender)).includes(reporter));
+  assert.equal((await request(senderThread, sender)).status, 200);
+
+  assert.equal((await request(senderThread, sender, 'POST', { message: 'reopen from sender' })).status, 201);
+  assert.ok((await conversationPeers(sender)).includes(reporter));
+  assert.equal((await request(senderThread, sender, 'DELETE')).status, 200);
+  await send(reporter, sender, 'reopen from recipient');
+  assert.ok((await conversationPeers(sender)).includes(reporter));
 });
