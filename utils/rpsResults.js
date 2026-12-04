@@ -1,5 +1,8 @@
 const { promisify } = require('node:util');
 
+const RPS_REVEAL_DELAY_MS = 2800;
+const RPS_LIVE_ROUND_MS = 8000;
+
 function roundId(game) {
   return game.roundId || [game.challengerId, game.opponentId, game.createdAt || game.expiresAt || 'legacy'].join(':');
 }
@@ -16,7 +19,28 @@ function makeRpsResult(game, opponentChoice, winnerId, bonusAwarded) {
     winnerId,
     bonusAwarded,
     completedAt,
-    revealAt: completedAt + 2800,
+    showAt: completedAt,
+    revealAt: completedAt + RPS_REVEAL_DELAY_MS,
+  };
+}
+
+function scheduleRpsResult(result, previousResults = []) {
+  const latestShowAt = previousResults.reduce((latest, previous) => {
+    const revealAt = Number(previous.revealAt);
+    const showAt = Number(previous.showAt);
+    const scheduledAt = Number.isFinite(showAt)
+      ? showAt
+      : Number.isFinite(revealAt) ? revealAt - RPS_REVEAL_DELAY_MS : Number(previous.completedAt);
+    return Number.isFinite(scheduledAt) ? Math.max(latest, scheduledAt) : latest;
+  }, -Infinity);
+  const completedAt = Number(result.completedAt) || Date.now();
+  const showAt = Number.isFinite(latestShowAt)
+    ? Math.max(completedAt, latestShowAt + RPS_LIVE_ROUND_MS)
+    : completedAt;
+  return {
+    ...result,
+    showAt,
+    revealAt: showAt + RPS_REVEAL_DELAY_MS,
   };
 }
 
@@ -24,6 +48,7 @@ function createRpsResults(db) {
   const run = promisify(db.run).bind(db);
   const all = promisify(db.all).bind(db);
   let ready;
+  let recordQueue = Promise.resolve();
 
   function initialize() {
     ready ||= promisify(db.exec).call(db, `
@@ -58,19 +83,36 @@ function createRpsResults(db) {
     return ready;
   }
 
-  return {
-    async record(result) {
-      await initialize();
+  async function recordResult(result) {
+    await initialize();
+    await run('BEGIN IMMEDIATE');
+    try {
+      const rows = await all(`SELECT result FROM rps_results
+        ORDER BY completed_at DESC, id DESC LIMIT 100`);
+      const scheduled = scheduleRpsResult(result, rows.map((row) => JSON.parse(row.result)));
       await run(`INSERT OR IGNORE INTO rps_results
         (id, challenger_id, opponent_id, winner_id, completed_at, result)
         VALUES (?, ?, ?, ?, ?, ?)`, [
-        result.id,
-        result.challengerId,
-        result.opponentId,
-        result.winnerId || null,
-        result.completedAt,
-        JSON.stringify(result),
+        scheduled.id,
+        scheduled.challengerId,
+        scheduled.opponentId,
+        scheduled.winnerId || null,
+        scheduled.completedAt,
+        JSON.stringify(scheduled),
       ]);
+      await run('COMMIT');
+      return scheduled;
+    } catch (error) {
+      await run('ROLLBACK').catch(() => {});
+      throw error;
+    }
+  }
+
+  return {
+    record(result) {
+      const queued = recordQueue.then(() => recordResult(result));
+      recordQueue = queued.catch(() => {});
+      return queued;
     },
     async recent(userId, limit = 8) {
       await initialize();
@@ -111,4 +153,11 @@ function createRpsResults(db) {
   };
 }
 
-module.exports = { createRpsResults, makeRpsResult, roundId };
+module.exports = {
+  RPS_LIVE_ROUND_MS,
+  RPS_REVEAL_DELAY_MS,
+  createRpsResults,
+  makeRpsResult,
+  roundId,
+  scheduleRpsResult,
+};

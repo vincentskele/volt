@@ -1,7 +1,11 @@
 const { randomUUID } = require('node:crypto');
 const { loadGames, saveGames } = require('../utils/persistRPS');
 const { awardRPSBonus } = require('../utils/rpsBonus');
-const { makeRpsResult, roundId } = require('../utils/rpsResults');
+const {
+  RPS_LIVE_ROUND_MS,
+  makeRpsResult,
+  roundId,
+} = require('../utils/rpsResults');
 
 const GAME_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const RPS_CHOICES = new Set(['rock', 'paper', 'scissors']);
@@ -64,6 +68,12 @@ function registerRpsChallenges(app, {
 } = {}) {
   const base = '/api/rps/challenges';
   const readCurrentGames = () => loadCurrentGames(loadGamesFn, saveGamesFn);
+  let mutationQueue = Promise.resolve();
+  const serializeMutation = (handler) => (req, res, next) => {
+    const run = mutationQueue.then(() => handler(req, res, next));
+    mutationQueue = run.catch(() => {});
+    return run;
+  };
 
   app.use(base, (req, res, next) => {
     res.set('Cache-Control', 'no-store');
@@ -124,6 +134,8 @@ function registerRpsChallenges(app, {
       winnerId: result.winnerId ? String(result.winnerId) : null,
       wager: Number(result.wager) || 0,
       completedAt: Number(result.completedAt),
+      showAt: Number(result.showAt) || Number(result.completedAt),
+      revealAt: Number(result.revealAt) || Number(result.completedAt),
     };
   }
 
@@ -140,10 +152,16 @@ function registerRpsChallenges(app, {
           outgoing.push(await presentGame(game, 'outgoing'));
         }
       }
-      const recent = results ? await results.recent(userId) : [];
+      const [recent, community] = results
+        ? await Promise.all([results.recent(userId), results.history(null, 100)])
+        : [[], []];
+      const live = await Promise.all(community.map(presentCommunityResult));
       return res.json({
         incoming, outgoing,
         recent: await Promise.all(recent.map((result) => presentResult(result, userId))),
+        live: live
+          .filter((round) => round.showAt + RPS_LIVE_ROUND_MS >= Date.now() - RPS_LIVE_ROUND_MS)
+          .sort((a, b) => a.showAt - b.showAt || a.id.localeCompare(b.id)),
         serverTime: Date.now(),
       });
     } catch (error) {
@@ -173,7 +191,7 @@ function registerRpsChallenges(app, {
     }
   });
 
-  app.post(base, async (req, res) => {
+  app.post(base, serializeMutation(async (req, res) => {
     const challengerId = String(req.user.userId);
     const opponentId = String(req.body?.opponentId || '').trim();
     const wager = Number(req.body?.wager);
@@ -223,9 +241,9 @@ function registerRpsChallenges(app, {
       console.error('Failed to create an RPS challenge:', error);
       return res.status(500).json({ message: 'Could not create the RPS challenge.' });
     }
-  });
+  }));
 
-  app.post(`${base}/:opponentId/respond`, async (req, res) => {
+  app.post(`${base}/:opponentId/respond`, serializeMutation(async (req, res) => {
     const userId = String(req.user.userId);
     const opponentId = String(req.params.opponentId || '');
     const choice = String(req.body?.choice || '').toLowerCase();
@@ -284,9 +302,12 @@ function registerRpsChallenges(app, {
         if (winnerId === userId && bonusCount <= 3) message += ' You also earned an 8 Volt daily win bonus.';
       }
 
-      const completed = makeRpsResult(game, choice, winnerId, bonusCount !== null && bonusCount <= 3);
+      let completed = makeRpsResult(game, choice, winnerId, bonusCount !== null && bonusCount <= 3);
       if (results) {
-        await results.record(completed).catch((error) => console.error('Failed to save the RPS result:', error));
+        completed = await results.record(completed).catch((error) => {
+          console.error('Failed to save the RPS result:', error);
+          return completed;
+        });
       }
       const revealedRound = await presentResult(completed, userId);
 
@@ -316,9 +337,9 @@ function registerRpsChallenges(app, {
       console.error('Failed to resolve an RPS challenge:', error);
       return res.status(500).json({ message: 'Could not finish the RPS challenge.' });
     }
-  });
+  }));
 
-  app.delete(`${base}/:opponentId`, (req, res) => {
+  app.delete(`${base}/:opponentId`, serializeMutation((req, res) => {
     const userId = String(req.user.userId);
     const opponentId = String(req.params.opponentId || '');
     try {
@@ -339,7 +360,7 @@ function registerRpsChallenges(app, {
       console.error('Failed to cancel an RPS challenge:', error);
       return res.status(500).json({ message: 'Could not cancel the RPS challenge.' });
     }
-  });
+  }));
 }
 
 module.exports = {

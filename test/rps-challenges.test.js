@@ -11,11 +11,13 @@ const { createRpsResults } = require('../utils/rpsResults');
 
 const ALICE = '100000000000000001';
 const BOB = '100000000000000002';
+const CHARLIE = '100000000000000003';
+const DANA = '100000000000000004';
 
 function createHarness(t) {
   let storedGames = new Map();
-  const balances = new Map([[ALICE, 100], [BOB, 100]]);
-  const members = new Map([[ALICE, 'Alice'], [BOB, 'Bob']]);
+  const balances = new Map([[ALICE, 100], [BOB, 100], [CHARLIE, 100], [DANA, 100]]);
+  const members = new Map([[ALICE, 'Alice'], [BOB, 'Bob'], [CHARLIE, 'Charlie'], [DANA, 'Dana']]);
   const app = express();
   const db = new sqlite3.Database(':memory:');
   t.after(() => promisify(db.close).call(db));
@@ -101,6 +103,12 @@ test('web members can send, discover, and resolve an RPS challenge', async (t) =
   assert.deepEqual([bob.recent[0].yourMove, bob.recent[0].theirMove, bob.recent[0].outcome],
     ['scissors', 'rock', 'loss']);
   assert.deepEqual(spectator.recent, []);
+  assert.equal(spectator.live.length, 1);
+  assert.equal(spectator.live[0].id, resolved.round.id);
+  assert.deepEqual(
+    [spectator.live[0].challengerName, spectator.live[0].opponentName],
+    ['Alice', 'Bob'],
+  );
 
   const communityHistory = await (await request('/history', ALICE)).json();
   assert.equal(communityHistory.matches.length, 1);
@@ -118,6 +126,57 @@ test('web members can send, discover, and resolve an RPS challenge', async (t) =
   );
   const bobHistory = await (await request(`/history?userId=${BOB}`, ALICE)).json();
   assert.deepEqual(bobHistory.stats, { played: 1, wins: 0, losses: 1, draws: 0 });
+});
+
+test('simultaneous RPS matches are saved and placed in one shared reveal queue', async (t) => {
+  const harness = createHarness(t);
+  const server = harness.app.listen(0, '127.0.0.1');
+  t.after(async () => promisify(server.close).call(server));
+  await once(server, 'listening');
+
+  const request = (path, userId, method = 'GET', body) => fetch(
+    `http://127.0.0.1:${server.address().port}/api/rps/challenges${path}`,
+    {
+      method,
+      headers: { 'X-Test-User': userId, 'Content-Type': 'application/json' },
+      ...(body && { body: JSON.stringify(body) }),
+    },
+  );
+
+  const creations = await Promise.all([
+    request('', ALICE, 'POST', { opponentId: BOB, wager: 5, choice: 'rock' }),
+    request('', CHARLIE, 'POST', { opponentId: DANA, wager: 7, choice: 'paper' }),
+  ]);
+  assert.deepEqual(creations.map(({ status }) => status), [201, 201]);
+  assert.equal(harness.getGames().size, 2);
+
+  const [bobInbox, danaInbox] = await Promise.all([
+    request('', BOB).then((response) => response.json()),
+    request('', DANA).then((response) => response.json()),
+  ]);
+  const resolutions = await Promise.all([
+    request(`/${ALICE}/respond`, BOB, 'POST', {
+      choice: 'paper', roundId: bobInbox.incoming[0].id,
+    }),
+    request(`/${CHARLIE}/respond`, DANA, 'POST', {
+      choice: 'scissors', roundId: danaInbox.incoming[0].id,
+    }),
+  ]);
+  assert.deepEqual(resolutions.map(({ status }) => status), [200, 200]);
+  assert.equal(harness.getGames().size, 0);
+
+  const [aliceView, danaView] = await Promise.all([
+    request('', ALICE).then((response) => response.json()),
+    request('', DANA).then((response) => response.json()),
+  ]);
+  assert.deepEqual(
+    aliceView.live.map(({ id, showAt, revealAt }) => ({ id, showAt, revealAt })),
+    danaView.live.map(({ id, showAt, revealAt }) => ({ id, showAt, revealAt })),
+  );
+  assert.equal(aliceView.live.length, 2);
+  assert.ok(aliceView.live[1].showAt - aliceView.live[0].showAt >= 8000);
+  assert.equal(aliceView.live[0].revealAt - aliceView.live[0].showAt, 2800);
+  assert.equal(aliceView.live[1].revealAt - aliceView.live[1].showAt, 2800);
 });
 
 test('RPS challenge validation prevents duplicates and supports declining', async (t) => {
@@ -169,4 +228,10 @@ test('RPS result storage migrates existing matches and keeps all-time stats', as
   assert.equal((await results.history(ALICE))[0].id, 'legacy-round');
   await results.record({ ...legacy, id: 'new-draw', winnerId: null, completedAt: Date.now() });
   assert.deepEqual(await results.stats(ALICE), { played: 2, wins: 1, losses: 0, draws: 1 });
+  const simultaneous = await Promise.all([
+    results.record({ ...legacy, id: 'queued-loss', winnerId: BOB, completedAt: Date.now() + 1 }),
+    results.record({ ...legacy, id: 'queued-win', winnerId: ALICE, completedAt: Date.now() + 1 }),
+  ]);
+  assert.ok(Math.abs(simultaneous[1].showAt - simultaneous[0].showAt) >= 8000);
+  assert.deepEqual(await results.stats(ALICE), { played: 4, wins: 2, losses: 1, draws: 1 });
 });

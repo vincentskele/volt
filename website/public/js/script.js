@@ -4105,8 +4105,6 @@ const rpsArenaMatches = document.getElementById('rpsArenaMatches');
 const rpsArenaStatus = document.getElementById('rpsArenaStatus');
 const rpsArenaReveal = document.getElementById('rpsArenaReveal');
 const rpsArenaHistory = document.getElementById('rpsArenaHistory');
-const rpsRevealDialog = document.getElementById('rpsRevealDialog');
-const rpsSoloReveal = document.getElementById('rpsSoloReveal');
 const rpsChallengeDialog = document.getElementById('rpsChallengeDialog');
 const rpsChallengeForm = document.getElementById('rpsChallengeForm');
 const rpsOpponentId = document.getElementById('rpsOpponentId');
@@ -4121,6 +4119,9 @@ let rpsActionPending = false;
 let dismissedRpsInboxKey = '';
 let latestRpsInboxKey = null;
 let latestRpsHistoryRoundId = null;
+let rpsLiveQueue = [];
+let rpsLiveServerOffset = 0;
+let rpsLiveTimer = null;
 let dmMemberSearchVersion = 0;
 let dmMemberSearchTimer = null;
 const CHAT_AUTO_SCROLL_THRESHOLD = 48;
@@ -4280,7 +4281,7 @@ async function loadUserProfileRps(userId, expectedVersion) {
   }
 }
 
-function renderRpsReveal(container, round, serverTime) {
+function renderCommunityRpsReveal(container, round, serverTime) {
   if (container.firstElementChild && container.dataset.roundId === (round?.id || '')) return;
   container.dataset.roundId = round?.id || '';
   const stage = document.createElement('div');
@@ -4288,7 +4289,7 @@ function renderRpsReveal(container, round, serverTime) {
   const status = document.createElement('p');
   status.setAttribute('role', 'status');
   if (!round) {
-    status.textContent = 'Choose RPS next to a player in the Online now list to start a challenge.';
+    status.textContent = 'No live matches are queued.';
     stage.append(status);
     container.replaceChildren(stage);
     return;
@@ -4310,16 +4311,16 @@ function renderRpsReveal(container, round, serverTime) {
     card.append(player, icon, label);
     return { card, icon, label };
   }
-  const you = makeMove('You');
+  const challenger = makeMove(round.challengerName || round.challengerId);
   const opponent = makeMove(round.opponentName || round.opponentId);
   const countdown = document.createElement('span');
   countdown.className = 'rps-countdown';
   countdown.setAttribute('aria-hidden', 'true');
-  players.append(you.card, countdown, opponent.card);
+  players.append(challenger.card, countdown, opponent.card);
   stage.append(players, status);
   container.replaceChildren(stage);
 
-  const revealAt = performance.now() + (round.revealAt - serverTime);
+  const revealAt = performance.now() + (Number(round.revealAt) - Number(serverTime));
   const animate = revealAt > performance.now() && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   function tick() {
     if (!stage.isConnected) return;
@@ -4329,25 +4330,64 @@ function renderRpsReveal(container, round, serverTime) {
       setTimeout(tick, (remaining % 1000 || 1000) + 12);
       return;
     }
-    for (const [player, move] of [[you, round.yourMove], [opponent, round.theirMove]]) {
+    for (const [player, move] of [
+      [challenger, round.challengerMove],
+      [opponent, round.opponentMove],
+    ]) {
       const [, icon, label] = RPS_MOVES.find(([value]) => value === move) || ['', '❔', 'Unknown'];
       player.icon.textContent = icon;
       player.label.textContent = label;
     }
-    const winner = { win: you, loss: opponent }[round.outcome];
+    const winner = round.winnerId === round.challengerId
+      ? challenger
+      : round.winnerId === round.opponentId ? opponent : null;
     winner?.card.classList.add('is-winner');
     countdown.textContent = 'VS';
     const wager = `${round.wager} Volt${round.wager === 1 ? '' : 's'}`;
-    const outcome = { win: `You win ${wager}!`, loss: `You lose ${wager}.`, draw: 'Draw. No Volts exchanged.' };
-    const bonus = round.bonusAwarded ? ' +8 Volts daily bonus.' : '';
-    status.textContent = `You played ${you.label.textContent}. ${round.opponentName || round.opponentId} played ${opponent.label.textContent}. ${outcome[round.outcome]}${bonus}`;
+    status.textContent = winner
+      ? `${winner === challenger ? round.challengerName : round.opponentName} wins ${wager}!`
+      : 'Draw. No Volts exchanged.';
     if (animate) {
+      const outcome = winner ? 'win' : 'draw';
       stage.classList.add('is-revealed');
-      playRpsResultEffect(stage, round.outcome, round.bonusAwarded);
+      playRpsResultEffect(stage, outcome);
     }
   }
   status.textContent = 'Both moves are locked in. Revealing…';
   tick();
+}
+
+function isRoboLoungeView() {
+  return chatIsVisible() && !chatView?.recipientId && Number(chatView?.room?.id) === 0;
+}
+
+function syncRpsArenaVisibility() {
+  if (!rpsArena) return;
+  const visible = isRoboLoungeView();
+  rpsArena.hidden = !visible;
+  if (!visible) rpsArena.open = false;
+}
+
+function renderRpsLiveQueue(live, serverTime) {
+  rpsLiveQueue = Array.isArray(live) ? live : [];
+  rpsLiveServerOffset = Date.now() - Number(serverTime || Date.now());
+  clearTimeout(rpsLiveTimer);
+  rpsLiveTimer = null;
+  if (!isRoboLoungeView()) return;
+
+  const now = Date.now() - rpsLiveServerOffset;
+  let index = -1;
+  for (let candidate = 0; candidate < rpsLiveQueue.length; candidate += 1) {
+    if (Number(rpsLiveQueue[candidate].showAt) <= now) index = candidate;
+  }
+  const round = index >= 0 ? rpsLiveQueue[index] : null;
+  renderCommunityRpsReveal(rpsArenaReveal, round, now);
+
+  const next = rpsLiveQueue[index + 1];
+  if (next) {
+    const delay = Math.max(20, Number(next.showAt) - now + 20);
+    rpsLiveTimer = setTimeout(() => renderRpsLiveQueue(rpsLiveQueue, Date.now() - rpsLiveServerOffset), delay);
+  }
 }
 
 function setRpsActionsDisabled(disabled) {
@@ -4360,7 +4400,7 @@ async function changeRpsChallenge(challenge, action, choice = null) {
   if (rpsActionPending) return;
   rpsActionPending = true;
   setRpsActionsDisabled(true);
-  if (chatIsVisible()) rpsArena.open = true;
+  if (isRoboLoungeView()) rpsArena.open = true;
   const status = rpsArenaIsVisible() ? rpsArenaStatus : rpsInboxStatus;
   status.textContent = action === 'respond'
     ? 'Revealing moves…'
@@ -4376,16 +4416,15 @@ async function changeRpsChallenge(challenge, action, choice = null) {
     const result = await parseResponsePayload(response);
     if (!response.ok) throw new Error(result.message || 'Could not update the RPS challenge.');
     status.textContent = '';
-    if (result.round && chatIsVisible()) {
+    if (result.round && isRoboLoungeView()) {
       rpsArena.open = true;
-      renderRpsReveal(rpsArenaReveal, result.round, result.serverTime);
+      await loadRpsChallenges(true);
     } else if (result.round) {
-      renderRpsReveal(rpsSoloReveal, result.round, result.serverTime);
-      if (!rpsRevealDialog.open) rpsRevealDialog.showModal();
+      status.textContent = `${result.message} The live reveal is queued in the Robo Lounge.`;
     } else {
       status.textContent = result.message;
     }
-    await loadRpsChallenges(true);
+    if (!result.round || !isRoboLoungeView()) await loadRpsChallenges(true);
     if (action === 'respond') fetchVoltBalance();
   } catch (error) {
     status.textContent = error.message || 'Could not update the RPS challenge.';
@@ -4401,14 +4440,16 @@ function renderRpsChallenges(challenges) {
   const outgoing = Array.isArray(challenges?.outgoing) ? challenges.outgoing : [];
   const active = [...incoming, ...outgoing];
   const recent = challenges.recent?.[0];
+  const live = Array.isArray(challenges?.live) ? challenges.live : [];
   if (recent?.id && latestRpsHistoryRoundId !== recent.id) {
     latestRpsHistoryRoundId = recent.id;
     if (rpsArenaIsVisible()) void loadCommunityRpsHistory();
   }
-  if (!rpsArenaReveal.firstElementChild || recent) renderRpsReveal(rpsArenaReveal, recent, challenges.serverTime);
+  renderRpsLiveQueue(live, challenges.serverTime);
+  const queued = live.filter((round) => Number(round.showAt) > Number(challenges.serverTime)).length;
   rpsArenaCount.textContent = incoming.length
     ? `${incoming.length} incoming`
-    : outgoing.length ? `${outgoing.length} waiting` : recent ? 'Recent result' : '';
+    : outgoing.length ? `${outgoing.length} waiting` : queued ? `${queued} queued` : live.length ? 'Live' : '';
   rpsInboxCount.textContent = String(incoming.length);
   const key = JSON.stringify(active.map(({ id, opponentName, wager }) => [id, opponentName, wager]));
   if (latestRpsInboxKey !== key) {
@@ -4428,7 +4469,7 @@ function renderRpsChallenges(challenges) {
 }
 
 function rpsArenaIsVisible() {
-  return chatIsVisible() && rpsArena.open;
+  return isRoboLoungeView() && rpsArena.open;
 }
 
 function makeRpsChallengeCard(challenge) {
@@ -4521,7 +4562,7 @@ rpsChallengeForm?.addEventListener('submit', async (event) => {
     const result = await parseResponsePayload(response);
     if (!response.ok) throw new Error(result.message || 'Could not send the RPS challenge.');
     rpsChallengeDialog.close();
-    if (chatIsVisible()) {
+    if (isRoboLoungeView()) {
       rpsArena.open = true;
       rpsArenaStatus.textContent = result.message;
     } else {
@@ -4543,6 +4584,7 @@ chatRpsChallengeButton?.addEventListener('click', () => {
   openRpsChallengeDialog({ userID: chatView.recipientId, username: document.getElementById('chatTitle')?.textContent });
 });
 rpsArena.addEventListener('toggle', () => {
+  if (!isRoboLoungeView()) return;
   void loadRpsChallenges();
   if (rpsArena.open) void loadCommunityRpsHistory();
 });
@@ -4647,6 +4689,7 @@ function openChatView(member = null, room = { id: 0, name: 'Robo Lounge' }) {
   };
   chatView = view;
   showSection('chatSection');
+  syncRpsArenaVisibility();
   document.getElementById('chatChannelLabel').textContent = member ? 'Direct message' : 'Community channel';
   title.textContent = member ? recipientName : room.name;
   document.getElementById('chatSubtitle').textContent = member
