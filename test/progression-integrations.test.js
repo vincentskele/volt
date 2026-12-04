@@ -62,5 +62,22 @@ test('regular, assigned, X quest, and DAO completion paths award dedicated XP ex
   assert.equal(progression.breakdown.find((row) => row.source === 'x_quest').xp, 20);
   assert.equal(progression.breakdown.find((row) => row.source === 'dao_call').xp, 100);
   assert.equal(progression.lifetimeXP, 220);
-  assert.deepEqual(await db.getBalances(userID), { wallet: 165, bank: 0 });
+  assert.deepEqual(await db.getBalances(userID), { wallet: 165 });
+
+  const legacyUserID = '100000000000000002';
+  await db.databaseReady;
+  await db.initUserEconomy(legacyUserID);
+  await run('UPDATE economy SET wallet = 40, bank = 35 WHERE userID = ?', [legacyUserID]);
+
+  assert.deepEqual(await db.consolidateLegacyBatteryBanks(), { changes: 1 });
+  assert.deepEqual(await db.getBalances(legacyUserID), { wallet: 75 });
+  const legacy = await new Promise((resolve, reject) => {
+    db.db.get('SELECT bank FROM economy WHERE userID = ?', [legacyUserID], (error, row) => {
+      if (error) reject(error);
+      else resolve(row);
+    });
+  });
+  assert.equal(legacy.bank, 0);
+  assert.deepEqual(await db.consolidateLegacyBatteryBanks(), { changes: 0 });
+  assert.deepEqual(await db.getBalances(legacyUserID), { wallet: 75 });
 });

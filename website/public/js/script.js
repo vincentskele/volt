@@ -276,7 +276,7 @@
   function getFormatter(type) {
     const formatters = {
       leaderboard: (item) =>
-        `User: ${item.userTag} | Wallet: ${item.wallet} | Battery Bank: ${item.bank} | Total: ${item.totalBalance}`,
+        `User: ${item.userTag} | Volts: ${item.totalBalance}`,
       admins: (item) => `Admin: ${item.userTag}`,
       shop: (item) =>
         `[${item.id}] ${item.name} - ${item.price} | Qty: ${item.quantity ?? 'N/A'} | Desc: ${item.description ?? ''}`,
@@ -334,7 +334,7 @@ async function loadLeaderboard() {
         if (typeof showSection === 'function') showSection('userProfileSection', { profileUserId: entry.userID });
       });
       const details = mode === 'volts'
-        ? `Solarian: ${entry.wallet} | Battery Bank: ${entry.bank} | Total: ${entry.totalBalance}`
+        ? `${entry.totalBalance} Volts`
         : `${formatAnalyticsNumber(entry.rankedXP)} XP · Level ${entry.level} · ${escapeHtml(entry.title)}`;
       item.innerHTML = `
         <span class="rank">${index + 1}. </span>
@@ -596,8 +596,19 @@ function showPurchaseModal(item) {
   // Modal content
   modalBox.innerHTML = `
     <h3>Confirm Purchase</h3>
-    <p>Are you sure you want to buy:</p>
-    <p><strong>${item.name}</strong> for <strong>⚡${item.price}</strong>?</p>
+    <p>How many <strong>${item.name}</strong> would you like to buy?</p>
+    <p>Price per item: <strong>⚡${item.price}</strong></p>
+    <label for="shopPurchaseQuantity">Quantity</label>
+    <input
+      type="number"
+      id="shopPurchaseQuantity"
+      min="1"
+      max="${item.quantity}"
+      step="1"
+      value="1"
+      style="margin: 10px 0; width: 100%; padding: 6px;"
+    />
+    <p id="shopPurchaseTotal">Total: <strong>⚡${item.price}</strong></p>
     <div class="modal-buttons">
       <button class="confirm-button" id="confirmPurchase">Confirm</button>
       <button class="cancel-button" id="cancelPurchase">Cancel</button>
@@ -608,9 +619,26 @@ function showPurchaseModal(item) {
   modalOverlay.appendChild(modalBox);
   document.body.appendChild(modalOverlay);
 
+  const quantityInput = document.getElementById('shopPurchaseQuantity');
+  const totalDisplay = document.getElementById('shopPurchaseTotal');
+  const confirmButton = document.getElementById('confirmPurchase');
+
+  const updateTotal = () => {
+    const quantity = Number(quantityInput.value);
+    const isValid = Number.isInteger(quantity) && quantity >= 1 && quantity <= item.quantity;
+    totalDisplay.innerHTML = isValid
+      ? `Total: <strong>⚡${item.price * quantity}</strong>`
+      : `Enter a whole number from 1 to ${item.quantity}.`;
+    confirmButton.disabled = !isValid;
+  };
+
+  quantityInput.addEventListener('input', updateTotal);
+
   // Add event listeners for buttons
-  document.getElementById('confirmPurchase').addEventListener('click', () => {
-    buyItem(item.name);
+  confirmButton.addEventListener('click', () => {
+    const quantity = Number(quantityInput.value);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > item.quantity) return;
+    buyItem(item.name, quantity);
     closeModal();
   });
 
@@ -628,8 +656,9 @@ function closeModal() {
 /**
  * Send buy request to the server.
  * @param {string} itemName - Name of the item to purchase.
+ * @param {number} quantity - Number of items to purchase.
  */
-async function buyItem(itemName) {
+async function buyItem(itemName, quantity = 1) {
   const token = localStorage.getItem('token');
   if (!token) {
     alert('You must be logged in to buy items.');
@@ -643,12 +672,12 @@ async function buyItem(itemName) {
         'Authorization': `Bearer ${token}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ itemName }),
+      body: JSON.stringify({ itemName, quantity }),
     });
 
     const result = await response.json();
     if (response.ok) {
-      showConfirmationPopup(`✅ Purchase successful! You bought "${itemName}".`);
+      showConfirmationPopup(result.message || `✅ Purchase successful! You bought ${quantity} x "${itemName}".`);
       // Re-fetch the Volt balance here:
       fetchVoltBalance();
     } else {
@@ -2101,7 +2130,7 @@ async function loadAdminAnalytics() {
       ['Volts spent', data.summary.spent, 'Member spending'],
       ['Volts transferred', data.summary.transferred, 'Sent to members'],
       ['Items redeemed', data.summary.redeemed, 'Item redemptions', true],
-      ['In circulation', data.summary.circulation, 'Current wallet + bank balances'],
+      ['In circulation', data.summary.circulation, 'Current Volt balances'],
       ['Members', data.summary.members, `${formatAnalyticsNumber(data.summary.activeMembers)} active in range`],
     ];
     renderAnalyticsStats('analyticsSummary', stats, data.redemptionItems || []);
@@ -2217,7 +2246,7 @@ async function loadMyStats() {
     showAnalyticsTrackingStart('myStatsTrackingStart', data.collectionStartedAt);
 
     const stats = [
-      ['Total balance', data.balance.total, `Wallet ${formatAnalyticsNumber(data.balance.wallet)} · Bank ${formatAnalyticsNumber(data.balance.bank)}`],
+      ['Total balance', data.balance.total, `${formatAnalyticsNumber(data.balance.wallet)} Volts`],
       ['Earned', data.summary.earned, 'Total earnings'],
       ['Earned (30 days)', data.summary.earned30, 'Last 30 days'],
       ['Spent', data.summary.spent, 'Total spending'],
@@ -6152,7 +6181,7 @@ async function fetchVoltBalance() {
       throw new Error(`Failed to fetch Volt balance: ${response.statusText}`);
     }
 
-    const { wallet, bank, totalBalance } = await response.json();
+    const { wallet, totalBalance } = await response.json();
     const solarianBalanceEl = document.getElementById("solarianBalance");
 
     if (solarianBalanceEl) {
@@ -6164,7 +6193,7 @@ async function fetchVoltBalance() {
       userProfileSolarian.textContent = `Volt Balance: ${totalBalance}`;
     }
 
-    console.log("✅ Volt Balance Updated:", { wallet, bank, totalBalance });
+    console.log("✅ Volt Balance Updated:", { wallet, totalBalance });
 
   } catch (error) {
     console.error("❌ Error fetching Volt balance:", error);

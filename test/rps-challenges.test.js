@@ -27,7 +27,7 @@ function createHarness(t) {
       req.user = { userId: req.get('X-Test-User'), username: req.get('X-Test-Name') };
       next();
     },
-    getBalances: async (userId) => ({ wallet: balances.get(userId) || 0, bank: 0 }),
+    getBalances: async (userId) => ({ wallet: balances.get(userId) || 0 }),
     updateWallet: async (userId, amount) => balances.set(userId, (balances.get(userId) || 0) + amount),
     findHolder: (userId) => members.has(userId) ? { username: members.get(userId) } : null,
     dbGet: async (sql, [userId]) => members.has(userId) ? { userID: userId, username: members.get(userId) } : null,

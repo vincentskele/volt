@@ -45,17 +45,15 @@ async function handleBalanceCommand(ctx, isSlash, targetUser = null) {
     }
 
     // Fetch balances from the database
-    const [{ wallet, bank }, progression] = await Promise.all([
+    const [{ wallet }, progression] = await Promise.all([
       db.getBalances(user.id),
       db.getMemberProgression(user.id),
     ]);
 
     // Format the response
     const response =
-      `**${user.username}'s Battery levels**\n` +
-      `Solarian: ${formatCurrency(wallet)}\n` +
-      `Battery bank: ${formatCurrency(bank)}\n` +
-      `Total: ${formatCurrency(wallet + bank)}\n` +
+      `**${user.username}'s Volt balance**\n` +
+      `Total: ${formatCurrency(wallet)}\n` +
       `Level ${progression.level} · ${progression.title} · ${progression.lifetimeXP.toLocaleString()} XP ` +
       `(${progression.xpRemaining.toLocaleString()} to next level)`;
 

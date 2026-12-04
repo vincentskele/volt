@@ -890,7 +890,7 @@ async function fetchDiscordUserInfo(userId) {
 
 /**
  * GET /api/leaderboard
- * Return top 10 by total (wallet + bank), plus userTag in place of userID.
+ * Return top users by wallet balance, plus userTag in place of userID.
  */
 app.get('/api/leaderboard', async (req, res) => {
   try {
@@ -899,8 +899,8 @@ app.get('/api/leaderboard', async (req, res) => {
     const offset = Math.max(0, Number(req.query.offset) || 0);
     if (requestedMode === 'volts') {
       const rows = await dbAll(
-        `SELECT userID, COALESCE(wallet, 0) AS wallet, COALESCE(bank, 0) AS bank,
-                COALESCE(wallet, 0) + COALESCE(bank, 0) AS totalBalance
+        `SELECT userID, COALESCE(wallet, 0) AS wallet,
+                COALESCE(wallet, 0) AS totalBalance
          FROM economy ORDER BY totalBalance DESC LIMIT ? OFFSET ?`,
         [limit, offset]
       );
@@ -1015,7 +1015,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
 
   try {
     const [balances, native, journal, redemptions, redemptionItems, activity, rewardSources, trendRows, topMembers, recent, meta, rafflePerformance] = await Promise.all([
-      dbGet(`SELECT COUNT(*) AS members, COALESCE(SUM(wallet + bank), 0) AS circulation FROM economy`),
+      dbGet(`SELECT COUNT(*) AS members, COALESCE(SUM(wallet), 0) AS circulation FROM economy`),
       dbGet(
         `SELECT
            (SELECT COALESCE(SUM(reward_amount), 0) FROM job_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?) AS questEarned,
@@ -1483,8 +1483,8 @@ app.get('/api/analytics/me', authenticateToken, async (req, res) => {
   try {
     const [balance, nativeTotals, journalTotals, quests, rewardSources, recent, redemptions, redemptionItems, meta] = await Promise.all([
       dbGet(
-        `SELECT COALESCE(wallet, 0) AS wallet, COALESCE(bank, 0) AS bank,
-                COALESCE(wallet, 0) + COALESCE(bank, 0) AS total
+        `SELECT COALESCE(wallet, 0) AS wallet,
+                COALESCE(wallet, 0) AS total
          FROM economy WHERE userID = ?`,
         [userId]
       ),
@@ -1584,7 +1584,6 @@ app.get('/api/analytics/me', authenticateToken, async (req, res) => {
       collectionStartedAt,
       balance: {
         wallet: Number(balance?.wallet || 0),
-        bank: Number(balance?.bank || 0),
         total: Number(balance?.total || 0),
       },
       summary: {
@@ -3504,8 +3503,8 @@ async function ensureEconomyProfileForDiscordUser(discordId) {
   if (!holder) return null;
 
   await dbRun(
-    `INSERT INTO economy (userID, wallet, bank)
-     VALUES (?, 0, 0)
+    `INSERT INTO economy (userID, wallet)
+     VALUES (?, 0)
      ON CONFLICT(userID) DO NOTHING`,
     [normalizedDiscordId]
   );
@@ -3825,7 +3824,7 @@ app.get('/api/volt-balance', authenticateToken, async (req, res) => {
   try {
     const userId = req.user.userId; // Get user ID from JWT
     const user = await dbGet(
-      `SELECT wallet, bank FROM economy WHERE userID = ?`,
+      `SELECT COALESCE(wallet, 0) AS wallet FROM economy WHERE userID = ?`,
       [userId]
     );
 
@@ -3833,10 +3832,10 @@ app.get('/api/volt-balance', authenticateToken, async (req, res) => {
       return res.status(404).json({ message: "User not found." });
     }
 
-    const { wallet, bank } = user;
-    const totalBalance = wallet + bank;
+    const { wallet } = user;
+    const totalBalance = wallet;
 
-    res.json({ wallet, bank, totalBalance });
+    res.json({ wallet, totalBalance });
   } catch (error) {
     console.error("❌ Error fetching Volt balance:", error);
     res.status(500).json({ message: "Internal server error." });
@@ -4168,9 +4167,9 @@ app.post('/api/redeem', authenticateToken, async (req, res) => {
 app.post('/api/buy', authenticateToken, async (req, res) => {
   const userId = req.user.userId;
   const { itemName, quantity } = req.body;
-  const qty = parseInt(quantity) || 1;
+  const qty = typeof quantity === 'undefined' ? 1 : Number(quantity);
 
-  if (!itemName || qty < 1) {
+  if (typeof itemName !== 'string' || !itemName.trim() || !Number.isSafeInteger(qty) || qty < 1) {
     return res.status(400).json({ error: 'Missing item name or invalid quantity.' });
   }
 
@@ -4192,6 +4191,9 @@ app.post('/api/buy', authenticateToken, async (req, res) => {
       }
 
       const totalCost = item.price * qty;
+      if (!Number.isSafeInteger(totalCost) || totalCost < 0) {
+        return res.status(400).json({ error: 'Invalid purchase total.' });
+      }
 
       db.get(`SELECT wallet FROM economy WHERE userID = ?`, [userId], (err, user) => {
         if (err) {
@@ -4253,7 +4255,7 @@ app.post('/api/buy', authenticateToken, async (req, res) => {
                     }
 
                     return res.json({
-                      message: `✅ You bought ${qty} "${item.name}" ticket(s) for ⚡${totalCost}.`,
+                      message: `✅ You bought ${qty} x "${item.name}" for ⚡${totalCost}.`,
                       bonusTickets: bonusInfo?.bonusTickets || 0,
                       bonusMilestones: bonusInfo?.milestones || [],
                     });

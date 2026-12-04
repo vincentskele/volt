@@ -20,12 +20,27 @@ const db = new SQLite.Database(databasePath, (err) => {
   } else {
     console.debug('Connected to SQLite database.');
     initializeDatabase(); // Automatically initialize DB on connection
-    db.run('SELECT 1', (readyError) => readyError ? rejectDatabaseReady(readyError) : resolveDatabaseReady());
   }
 });
 // Queue analytics tables immediately so early bot events cannot race initialization.
 initializeAnalytics(db);
 const progressionReady = progression.initializeProgression(db);
+
+// Retiring battery banks is a startup-gated, atomic migration. Repeating it is
+// harmless and catches deposits from an older process during a rolling deploy.
+function consolidateLegacyBatteryBanks() {
+  return new Promise((resolve, reject) => {
+    db.run(
+      `UPDATE economy
+       SET wallet = COALESCE(wallet, 0) + COALESCE(bank, 0), bank = 0
+       WHERE COALESCE(bank, 0) <> 0`,
+      function onConsolidated(err) {
+        if (err) return reject(err);
+        return resolve({ changes: this.changes });
+      }
+    );
+  });
+}
 
 function insertXpEventsInCurrentTransaction(events, callback) {
   let index = 0;
@@ -43,7 +58,8 @@ function initializeDatabase() {
   db.serialize(() => {
     console.debug('Initializing database tables.');
 
-    // Economy Table (Users, Wallet, Bank, Login Data)
+    // Economy Table (Users, Wallet, Login Data). The bank column is retained as
+    // a zeroed compatibility tombstone so older databases can migrate safely.
     db.run(`
       CREATE TABLE IF NOT EXISTS economy (
         userID TEXT PRIMARY KEY,
@@ -566,6 +582,18 @@ db.run(`
       }
     );
 
+    // Queue this after schema initialization so databaseReady means balances
+    // have been consolidated and the rest of the database is usable.
+    consolidateLegacyBatteryBanks()
+      .then(({ changes }) => {
+        if (changes) console.log(`✅ Consolidated ${changes} legacy battery bank balance(s).`);
+        resolveDatabaseReady();
+      })
+      .catch((migrationError) => {
+        console.error('❌ Error consolidating legacy battery banks:', migrationError);
+        rejectDatabaseReady(migrationError);
+      });
+
     console.debug('Database initialization complete.');
   });
 }
@@ -579,7 +607,7 @@ async function initUserEconomy(userID) {
   await databaseReady;
   return new Promise((resolve, reject) => {
     db.run(
-      `INSERT OR IGNORE INTO economy (userID, wallet, bank) VALUES (?, 0, 0)`,
+      `INSERT OR IGNORE INTO economy (userID, wallet) VALUES (?, 0)`,
       [userID],
       (err) => (err ? reject(err) : resolve())
     );
@@ -589,10 +617,9 @@ async function initUserEconomy(userID) {
 function getLeaderboard(limit = 10) {
   return new Promise((resolve, reject) => {
     db.all(
-      `SELECT userID, 
-              IFNULL(wallet, 0) AS wallet, 
-              IFNULL(bank, 0) AS bank, 
-              (IFNULL(wallet, 0) + IFNULL(bank, 0)) AS totalBalance 
+      `SELECT userID,
+              IFNULL(wallet, 0) AS wallet,
+              IFNULL(wallet, 0) AS totalBalance
        FROM economy 
        ORDER BY totalBalance DESC 
        LIMIT ?`,
@@ -613,11 +640,11 @@ async function getBalances(userID) {
   await initUserEconomy(userID);
   return new Promise((resolve, reject) => {
     db.get(
-      `SELECT wallet, bank FROM economy WHERE userID = ?`,
+      `SELECT IFNULL(wallet, 0) AS wallet FROM economy WHERE userID = ?`,
       [userID],
       (err, row) => {
         if (err) return reject('Balance check failed');
-        else resolve(row || { wallet: 0, bank: 0 });
+        else resolve(row || { wallet: 0 });
       }
     );
   });
@@ -924,44 +951,6 @@ async function transferFromWallet(fromUserID, toUserID, amount) {
               }
             });
           });
-        });
-      });
-    });
-  });
-}
-
-async function withdraw(userID, amount) {
-  if (amount <= 0) throw new Error('Invalid withdrawal amount.');
-  await initUserEconomy(userID);
-  return new Promise((resolve, reject) => {
-    db.serialize(() => {
-      db.get(`SELECT bank FROM economy WHERE userID = ?`, [userID], (err, row) => {
-        if (err || !row || row.bank < amount) {
-          return reject('Insufficient funds in the bank or error occurred.');
-        }
-        db.run(`UPDATE economy SET bank = bank - ?, wallet = wallet + ? WHERE userID = ?`, [amount, amount, userID], (err) => {
-          if (err) return reject('Failed to process withdrawal.');
-          void recordAnalyticsEvent(db, { eventType: 'account_transfer', userId: userID, amount, source: 'bank_withdrawal' });
-          resolve();
-        });
-      });
-    });
-  });
-}
-
-async function deposit(userID, amount) {
-  if (amount <= 0) throw new Error('Invalid deposit amount.');
-  await initUserEconomy(userID);
-  return new Promise((resolve, reject) => {
-    db.serialize(() => {
-      db.get(`SELECT wallet FROM economy WHERE userID = ?`, [userID], (err, row) => {
-        if (err || !row || row.wallet < amount) {
-          return reject('Insufficient funds in wallet.');
-        }
-        db.run(`UPDATE economy SET wallet = wallet - ?, bank = bank + ? WHERE userID = ?`, [amount, amount, userID], (err) => {
-          if (err) return reject('Failed to deposit funds.');
-          void recordAnalyticsEvent(db, { eventType: 'account_transfer', userId: userID, amount, source: 'bank_deposit' });
-          resolve();
         });
       });
     });
@@ -1779,7 +1768,7 @@ async function completePendingXQuestSubmissions(userID, totalReward, completedBy
                 insertXpEventsInCurrentTransaction(xpEvents, (xpError) => {
                   if (xpError) return db.run('ROLLBACK', () => reject(xpError));
                   db.run(
-                    `INSERT OR IGNORE INTO economy (userID, wallet, bank) VALUES (?, 0, 0)`,
+                    `INSERT OR IGNORE INTO economy (userID, wallet) VALUES (?, 0)`,
                     [userID],
                     (insertErr) => {
                     if (insertErr) {
@@ -3866,18 +3855,17 @@ function registerUser(discord_id, username, password) {
           return reject('Username is already taken.');
         }
 
-        // Get current wallet and bank balances if user exists
-        db.get(`SELECT wallet, bank FROM economy WHERE userID = ?`, [discord_id], (err, balances) => {
+        // Preserve the current balance if the account already exists.
+        db.get(`SELECT wallet FROM economy WHERE userID = ?`, [discord_id], (err, balances) => {
           if (err) return reject('Failed to fetch existing balance.');
 
           const wallet = balances ? balances.wallet : 0;
-          const bank = balances ? balances.bank : 0;
 
           db.run(
-            `INSERT INTO economy (userID, username, password, wallet, bank)
-             VALUES (?, ?, ?, ?, ?)
+            `INSERT INTO economy (userID, username, password, wallet)
+             VALUES (?, ?, ?, ?)
              ON CONFLICT(userID) DO UPDATE SET username = excluded.username, password = excluded.password`,
-            [discord_id, username, hash, wallet, bank],
+            [discord_id, username, hash, wallet],
             function (err) {
               if (err) {
                 console.error('Error registering user:', err);
@@ -3985,6 +3973,7 @@ module.exports = {
   removeAdmin,
   getAdmins,
   initUserEconomy,
+  consolidateLegacyBatteryBanks,
   getBalances,
   updateWallet,
   updateDaoCallRewardTimestamp,
@@ -3995,8 +3984,6 @@ module.exports = {
   awardDaoCallAttendance,
   transferFromWallet,
   robUser,
-  withdraw,
-  deposit,
   getLeaderboard,
 
   // Shop

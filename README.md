@@ -3,7 +3,7 @@
 Volt is an open source Discord bot and Web Dashboard designed by RoboDAO for RoboDAO to provide a fun and interactive Discord Volt system paired with a basic UI.
 
 ## Features
-- **Volt System**: Manage Volts with commands like deposit, withdraw, and give.
+- **Volt System**: Manage and transfer Volts with commands like volts and give.
 - **Shop System**: Buy, sell, and redeem items.
 - **Jobs**: Assign jobs to Solarians for Volts.
 - **Member progression**: Permanent XP, levels, Solarian milestone titles, activity streaks, and consistency rewards.
@@ -49,8 +49,6 @@ Follow these steps to set up PizzaBot on your server:
 
 ### Point system
 - **`volts`**: Check Volt balances.
-- **`deposit <amount>`**: Move Volts from Solarian to their battery bank.
-- **`withdraw <amount>`**: Move Volts from battery bank to Solarian.
 - **`drain @username`**: Attempt to drain another Solarian's Volts.
 - **`give @username <amount>`**: Transfer Volts to another Solarian.
 - **`leaderboard`**: Shows top 10 total balances.
