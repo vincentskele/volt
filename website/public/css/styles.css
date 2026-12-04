@@ -777,7 +777,7 @@ code {
   text-transform: none;
 }
 
-.rps-arena summary {
+.rps-arena > summary {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -787,7 +787,7 @@ code {
   font-weight: 750;
 }
 
-.rps-arena summary::after {
+.rps-arena > summary::after {
   content: '';
   width: 8px;
   height: 8px;
@@ -797,7 +797,7 @@ code {
   transform: rotate(45deg);
 }
 
-.rps-arena[open] summary::after {
+.rps-arena[open] > summary::after {
   margin-bottom: 0;
   transform: rotate(225deg);
 }
@@ -986,7 +986,32 @@ code {
   border-top: 1px solid rgba(242, 162, 75, 0.28);
 }
 
-.rps-history-section h3,
+.rps-history-section > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.rps-history-section > summary::-webkit-details-marker { display: none; }
+
+.rps-history-section > summary::after {
+  content: '';
+  width: 7px;
+  height: 7px;
+  margin: 0 4px 3px auto;
+  border: solid var(--accent);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+.rps-history-section[open] > summary::after {
+  margin-bottom: 0;
+  transform: rotate(225deg);
+}
+
+.rps-history-section > summary,
 .profile-rps-heading h3 {
   margin: 0;
   color: var(--accent);
