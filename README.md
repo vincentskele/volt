@@ -108,3 +108,16 @@ REACTION_REWARD_CHANNELS=111111111111111111,333333333333333333
 
 The legacy singular `ANNOUNCEMENT_CHANNEL_ID` and `REACTION_REWARD_CHANNEL` settings remain supported. If no announcement channel is set, announcement destinations fall back to the configured reaction reward channels.
 
+## Volt Bomb
+
+Volt Bomb rewards the member whose eligible Discord message lands on a hidden random target. It persists the active sequence in SQLite across restarts and chooses a new inclusive target after each payout. The reward amount and both message limits must be positive integers.
+
+Set `VOLT_BOMB_CATEGORY_ID` to count eligible messages across all channels in that Discord category, including their threads and forum posts. Leave it blank to use `MESSAGE_REWARD_CHANNELS`. The category setting applies only to Volt Bomb.
+
+```env
+VOLT_BOMB_AMOUNT=100
+VOLT_BOMB_MIN_MESSAGES=50
+VOLT_BOMB_MAX_MESSAGES=100
+VOLT_BOMB_CATEGORY_ID=
+```
+

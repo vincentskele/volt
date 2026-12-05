@@ -1544,7 +1544,10 @@ app.post('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req
       `Queue entry: ${result.lastID}`,
       `Scheduled: ${new Date(scheduledAt * 1000).toISOString()}`,
       `Channel: ${channelId}`,
-    ]);
+    ], {
+      actionUrl: getReviewAnnouncementPreviewUrl(result.lastID),
+      actionLabel: 'View announcement preview',
+    });
     return res.status(201).json({ message: 'Announcement approved and queued.', id: result.lastID, scheduledAt, channelId });
   } catch (error) {
     console.error('Failed to queue review announcement:', error);
@@ -1575,7 +1578,10 @@ app.patch('/api/admin/reviews/queue/:id', authenticateToken, requireAdmin, async
       [content, channelId, id]
     );
     if (!result.changes) return res.status(409).json({ message: 'This announcement is no longer queued.' });
-    await logAdminChange(req.user.userId, `Review announcement edited (#${id})`, ['Queued content updated']);
+    await logAdminChange(req.user.userId, `Review announcement edited (#${id})`, ['Queued content updated'], {
+      actionUrl: getReviewAnnouncementPreviewUrl(id),
+      actionLabel: 'View announcement preview',
+    });
     return res.json({ message: 'Queued announcement updated.' });
   } catch (error) {
     console.error(`Failed to edit queued review announcement #${id}:`, error);
@@ -3666,7 +3672,11 @@ async function requireAdmin(req, res, next) {
   }
 }
 
-async function logAdminChange(adminId, title, lines = []) {
+function getReviewAnnouncementPreviewUrl(id) {
+  return `${getServerOrigin()}/?reviewAnnouncement=${encodeURIComponent(id)}#admin/reviews`;
+}
+
+async function logAdminChange(adminId, title, lines = [], options = {}) {
   try {
     const channelId = WEB_ADMIN_EDITS_CHANNEL_ID;
     if (!channelId) return;
@@ -3687,6 +3697,13 @@ async function logAdminChange(adminId, title, lines = []) {
         { name: 'Details', value: details, inline: false }
       )
       .setTimestamp();
+    if (options.actionUrl) {
+      embed.addFields({
+        name: 'Announcement',
+        value: `[${options.actionLabel || 'Open'}](${options.actionUrl})`,
+        inline: false,
+      });
+    }
     await channel.send({ embeds: [embed] });
   } catch (err) {
     console.error('❌ Failed to log admin change:', err);
@@ -3743,7 +3760,11 @@ async function processReviewAnnouncementQueue() {
         await logAdminChange(
           announcement.approved_by,
           `${announcement.type === 'weekly' ? 'Weekly' : 'Monthly'} review announced`,
-          [`Queue entry: ${announcement.id}`, `Discord message: ${message.id}`, `Channel: ${channelId}`]
+          [`Queue entry: ${announcement.id}`, `Discord message: ${message.id}`, `Channel: ${channelId}`],
+          {
+            actionUrl: `https://discord.com/channels/${GUILD_ID}/${channelId}/${message.id}`,
+            actionLabel: 'View announcement in Discord',
+          }
         );
       } catch (error) {
         console.error(`Failed to send queued review announcement #${announcement.id}:`, error);
@@ -3947,7 +3968,11 @@ app.get("/auth/discord/callback", async (req, res) => {
       localStorage.setItem("token", payload.token);
       localStorage.setItem("discordUserID", payload.userId);
       localStorage.setItem("username", payload.username);
-      window.location.replace("/");
+      const announcementId = sessionStorage.getItem("discordLoginReviewAnnouncement");
+      sessionStorage.removeItem("discordLoginReviewAnnouncement");
+      window.location.replace(/^\\d+$/.test(announcementId || "")
+        ? "/?reviewAnnouncement=" + announcementId + "#admin/reviews"
+        : "/");
     </script>
   </body>
 </html>`);

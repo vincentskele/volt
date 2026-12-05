@@ -11,6 +11,7 @@ const {
   zonedDateTimeToEpoch,
 } = require('./utils/voiceRewardWindow');
 const { UPDATES_REWARD_CHANNEL_ID, resolveReactionRewardChannelIds } = require('./announcement-config');
+const { createVoltBombService, isVoltBombChannel, resolveVoltBombConfig } = require('./volt-bomb');
 
 /**
  * Capture the last 160 structured console entries for the dashboard.
@@ -61,6 +62,8 @@ console.debug = function (...args) {
 
 // Import the required database functions (adjust to your actual db.js exports).
 const {
+  db: sqliteDb,
+  databaseReady,
   getPendingGiveaways,
   getGiveawayEntries,
   deleteGiveaway,
@@ -745,6 +748,20 @@ const MESSAGE_REWARD_LIMIT = parseInt(process.env.MESSAGE_REWARD_LIMIT, 10) || 8
 const REACTION_REWARD_AMOUNT = parseInt(process.env.REACTION_REWARD_AMOUNT, 10) || 20;
 const FIRST_MESSAGE_BONUS = parseInt(process.env.FIRST_MESSAGE_BONUS, 10) || 50;
 const FIRST_MESSAGE_BONUS_CHANNEL = process.env.FIRST_MESSAGE_BONUS_CHANNEL || ""; // Default: all channels
+const VOLT_BOMB_IMAGE_PATH = path.join(__dirname, 'website', 'public', 'VOLT_BOMB_Robot_Celebration.gif');
+const VOLT_BOMB_ANNOUNCEMENT_TTL_MS = 3 * 60_000;
+const voltBombConfig = resolveVoltBombConfig();
+const voltBomb = createVoltBombService(sqliteDb, { config: voltBombConfig, databaseReady });
+if (!voltBombConfig.enabled && voltBombConfig.reason !== 'not configured') {
+  console.warn(`⚠️ Volt Bomb disabled: ${voltBombConfig.reason}.`);
+}
+if (voltBombConfig.enabled) {
+  Promise.all([databaseReady, voltBomb.ready])
+    .then(() => console.log(
+      `💣 Volt Bomb armed for a random message between ${voltBombConfig.minMessages} and ${voltBombConfig.maxMessages}.`
+    ))
+    .catch((error) => console.error('Failed to initialize Volt Bomb:', error));
+}
 
 // Function to save message counts to file
 function saveMessageCounts() {
@@ -808,6 +825,36 @@ client.on('messageCreate', async (message) => {
       firstMessageBonusGiven: false,
     };
     userMessageCounts.set(userId, userData);
+  }
+
+  // Count every eligible message in the Volt Bomb channels, independent
+  // of whether this user has reached their regular daily message reward limit.
+  if (voltBombConfig.enabled && isVoltBombChannel(message.channel, voltBombConfig.categoryId, allowedChannels)) {
+    try {
+      const bombResult = await voltBomb.recordMessage({
+        messageId: message.id,
+        userId,
+        channelId: message.channel.id,
+        createdAt: Math.floor(message.createdTimestamp / 1000),
+      });
+      if (bombResult.awarded && !bombResult.duplicate) {
+        console.log(
+          `💥 Volt Bomb awarded ${bombResult.award.amount} to ${message.author.username} ` +
+          `on message #${bombResult.award.target_messages} of sequence ${bombResult.award.sequence_number}.`
+        );
+        await message.reply({
+          content: `💥 **VOLT BOMB!** <@${userId}> received **${bombResult.award.amount}${points.symbol}** ` +
+            'for landing on the winning message! A new bomb is now armed.',
+          files: fs.existsSync(VOLT_BOMB_IMAGE_PATH) ? [VOLT_BOMB_IMAGE_PATH] : [],
+        }).then((announcement) => {
+          setTimeout(() => {
+            announcement.delete().catch((error) => console.error('Failed to delete Volt Bomb announcement:', error));
+          }, VOLT_BOMB_ANNOUNCEMENT_TTL_MS).unref();
+        }).catch((error) => console.error('Volt Bomb was awarded, but its announcement failed:', error));
+      }
+    } catch (error) {
+      console.error('Failed to process Volt Bomb message:', error);
+    }
   }
 
   // Determine if the current channel qualifies for a bonus.

@@ -1534,6 +1534,9 @@ if (loginButton) {
 
         // Show the post-login buttons (Inventory & Logout)
         showPostLoginButtons();
+        if (getRequestedReviewAnnouncementId()) {
+          window.location.hash = '#admin/reviews';
+        }
       } else {
         console.error("❌ Login failed:", data.message);
         alert(`Login failed: ${data.message}`);
@@ -1549,6 +1552,12 @@ if (loginButton) {
 
 if (discordLoginButton) {
   discordLoginButton.addEventListener('click', () => {
+    const announcementId = getRequestedReviewAnnouncementId();
+    if (announcementId) {
+      sessionStorage.setItem('discordLoginReviewAnnouncement', String(announcementId));
+    } else {
+      sessionStorage.removeItem('discordLoginReviewAnnouncement');
+    }
     window.location.href = '/auth/discord';
   });
 }
@@ -1784,6 +1793,32 @@ async function loadReviewQueue() {
   }
 }
 
+async function openQueuedReviewAnnouncement(item) {
+  if (!item || item.status !== 'queued') return false;
+  const draft = document.getElementById('reviewDraft');
+  const status = document.getElementById('reviewStatus');
+  if (!draft || !status) return false;
+
+  currentReviewType = item.type;
+  currentReviewPeriod = {
+    type: item.type,
+    since: item.periodSince,
+    until: item.periodUntil,
+    timeZone: item.timeZone || currentReviewPeriod?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone,
+  };
+  currentReviewScheduledAt = item.scheduledAt;
+  setReviewChannels(currentReviewChannels, currentReviewChannelId, item.channelId);
+  draft.value = item.content;
+  document.getElementById('reviewEditor').hidden = false;
+  setReviewQueueEditMode(item);
+  updateReviewCharacterCount();
+  await loadReviewDraftSlots(item.type).catch(() => {});
+  status.classList.remove('review-error');
+  status.textContent = `Previewing queued ${item.type} announcement #${item.id}.`;
+  draft.focus();
+  return true;
+}
+
 async function generateReviewDraft(type) {
   const editor = document.getElementById('reviewEditor');
   const draft = document.getElementById('reviewDraft');
@@ -1822,6 +1857,12 @@ async function generateReviewDraft(type) {
     status.classList.add('review-error');
     status.textContent = error.message || 'Could not generate the announcement.';
   }
+}
+
+function getRequestedReviewAnnouncementId() {
+  const value = new URLSearchParams(window.location.search).get('reviewAnnouncement');
+  const id = Number(value);
+  return /^\d+$/.test(value || '') && Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
 function initializeAdminReviews() {
@@ -1930,23 +1971,7 @@ function initializeAdminReviews() {
       const item = currentReviewQueue.find((announcement) => Number(announcement.id) === id);
       if (!item) return;
       if (editButton) {
-        currentReviewType = item.type;
-        currentReviewPeriod = {
-          type: item.type,
-          since: item.periodSince,
-          until: item.periodUntil,
-          timeZone: item.timeZone || currentReviewPeriod?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone,
-        };
-        currentReviewScheduledAt = item.scheduledAt;
-        setReviewChannels(currentReviewChannels, currentReviewChannelId, item.channelId);
-        draft.value = item.content;
-        document.getElementById('reviewEditor').hidden = false;
-        setReviewQueueEditMode(item);
-        updateReviewCharacterCount();
-        await loadReviewDraftSlots(item.type).catch(() => {});
-        status.classList.remove('review-error');
-        status.textContent = `Editing queued ${item.type} announcement #${item.id}.`;
-        draft.focus();
+        await openQueuedReviewAnnouncement(item);
         return;
       }
       if (!window.confirm(`Delete queued ${item.type} announcement #${item.id}?`)) return;
@@ -2072,8 +2097,14 @@ function initializeAdminReviews() {
     });
   }
 
-  loadReviewQueue();
-  if (!draft.value) generateReviewDraft(currentReviewType);
+  const requestedAnnouncementId = getRequestedReviewAnnouncementId();
+  loadReviewQueue().then(async () => {
+    const requestedAnnouncement = requestedAnnouncementId
+      ? currentReviewQueue.find((item) => Number(item.id) === requestedAnnouncementId)
+      : null;
+    if (await openQueuedReviewAnnouncement(requestedAnnouncement)) return;
+    if (!draft.value) generateReviewDraft(currentReviewType);
+  });
 }
 
 function analyticsLabel(value) {
