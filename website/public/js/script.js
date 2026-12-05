@@ -53,7 +53,10 @@
   let currentReviewScheduledAt = null;
   let currentReviewDrafts = [];
   let currentReviewQueue = [];
+  let currentReviewChannels = [];
+  let currentReviewChannelId = null;
   let editingReviewQueueId = null;
+  let reviewChartRequest = null;
 
   function getAuthToken() {
     return localStorage.getItem('token') || '';
@@ -1626,6 +1629,91 @@ function formatReviewTime(timestamp, timeZone) {
   }).format(new Date(Number(timestamp) * 1000));
 }
 
+function formatReviewPeriod(period, timeZone) {
+  if (!period?.since || !period?.until) return 'period not selected';
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+  return `${formatter.format(new Date(Number(period.since) * 1000))} – ${formatter.format(new Date((Number(period.until) - 1) * 1000))}`;
+}
+
+function setReviewChannels(channels, defaultChannelId, preferredChannelId = null) {
+  const select = document.getElementById('reviewChannel');
+  currentReviewChannels = Array.isArray(channels) ? channels : [];
+  if (!select) return;
+  select.innerHTML = currentReviewChannels.length
+    ? currentReviewChannels.map((channel) => `<option value="${escapeHtml(channel.id)}">${escapeHtml(channel.name)}</option>`).join('')
+    : '<option value="">No channels configured</option>';
+  const requested = preferredChannelId || defaultChannelId;
+  currentReviewChannelId = currentReviewChannels.some((channel) => channel.id === requested)
+    ? requested
+    : (currentReviewChannels[0]?.id || null);
+  select.value = currentReviewChannelId || '';
+  select.disabled = !currentReviewChannels.length;
+  renderReviewDestinationSummary();
+}
+
+function renderReviewDestinationSummary(customDateTime = null) {
+  const summary = document.getElementById('reviewDestinationSummary');
+  if (!summary) return;
+  const channel = currentReviewChannels.find((item) => item.id === currentReviewChannelId);
+  const timeZone = currentReviewPeriod?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const customInput = document.getElementById('customReviewDateTime');
+  const customForm = document.getElementById('customReviewSchedule');
+  const customOpen = Boolean(customForm && !customForm.hidden);
+  const localSchedule = customDateTime ?? (customOpen ? customInput?.value : '');
+  const when = customOpen
+    ? (localSchedule ? `${localSchedule.replace('T', ' at ')} (${timeZone})` : 'Choose a custom send time')
+    : (formatReviewTime(currentReviewScheduledAt, timeZone) || 'send time not selected');
+  const period = formatReviewPeriod(currentReviewPeriod, timeZone);
+  summary.innerHTML = `<span><strong>Where:</strong> ${escapeHtml(channel?.name || 'No channel selected')}<br><strong>When:</strong> ${escapeHtml(when)}<br><strong>Covers:</strong> ${escapeHtml(period)}</span>`;
+}
+
+async function loadReviewChartPreview(type, period) {
+  reviewChartRequest?.abort();
+  const preview = document.getElementById('reviewChartPreview');
+  preview.hidden = type !== 'weekly' || !period?.since || !period?.until;
+  if (preview.hidden) return;
+
+  const request = new AbortController();
+  reviewChartRequest = request;
+  const status = document.getElementById('reviewChartStatus');
+  const content = document.getElementById('reviewChartContent');
+  const image = document.getElementById('reviewChartImage');
+  const legend = document.getElementById('reviewChartLegend');
+  document.getElementById('reviewChartPeriod').textContent = formatReviewPeriod(period, period.timeZone);
+  content.hidden = true;
+  status.textContent = 'Loading chart…';
+
+  try {
+    const params = new URLSearchParams({ since: period.since, until: period.until });
+    const response = await fetch(`/api/admin/reviews/chart-preview?${params}`, {
+      headers: getAuthHeaders(),
+      signal: request.signal,
+    });
+    if (!response.ok) throw new Error('Chart preview request failed.');
+    const { image: chartImage, sources } = await response.json();
+    if (request.signal.aborted) return;
+    legend.replaceChildren(...sources.map((source) => {
+      const item = document.createElement('li');
+      const swatch = document.createElement('span');
+      swatch.className = 'review-chart-swatch';
+      swatch.style.backgroundColor = source.color;
+      swatch.setAttribute('aria-hidden', 'true');
+      item.append(swatch, `${source.label} · ${formatAnalyticsNumber(source.amount)} Volts`);
+      return item;
+    }));
+    image.src = chartImage;
+    content.hidden = false;
+    status.textContent = sources.length ? '' : 'No Volt rewards were recorded during this period.';
+  } catch (error) {
+    if (!request.signal.aborted) status.textContent = 'Could not load the chart preview.';
+  }
+}
+
 function setReviewQueueEditMode(item = null) {
   const sendButton = document.getElementById('sendReviewAnnouncement');
   const cancelButton = document.getElementById('cancelReviewQueueEdit');
@@ -1636,6 +1724,8 @@ function setReviewQueueEditMode(item = null) {
   customButton.hidden = Boolean(item);
   customButton.setAttribute('aria-expanded', 'false');
   document.getElementById('customReviewSchedule').hidden = true;
+  renderReviewDestinationSummary();
+  void loadReviewChartPreview(currentReviewType, currentReviewPeriod);
 }
 
 function renderReviewDraftSlots() {
@@ -1669,7 +1759,8 @@ async function loadReviewQueue() {
     const response = await fetch('/api/admin/reviews/queue', { headers: getAuthHeaders() });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.message || 'Could not load queue.');
-    currentReviewQueue = payload.announcements || [];
+    setReviewChannels(payload.channels, payload.defaultChannelId, currentReviewChannelId);
+    currentReviewQueue = (payload.announcements || []).map((item) => ({ ...item, timeZone: payload.timeZone }));
     const active = currentReviewQueue.filter((item) => item.status !== 'sent').slice(0, 5);
     if (!active.length) {
       queue.innerHTML = '<span class="analytics-muted">No announcements currently queued.</span>';
@@ -1677,11 +1768,12 @@ async function loadReviewQueue() {
     }
     queue.innerHTML = `<strong>Announcement queue</strong>${active.map((item) => {
       const when = formatReviewTime(item.scheduledAt, payload.timeZone);
+      const period = formatReviewPeriod({ since: item.periodSince, until: item.periodUntil }, payload.timeZone);
       const error = item.lastError ? ` — ${escapeHtml(item.lastError)}` : '';
       const actions = item.status === 'queued'
         ? `<span class="review-queue-actions"><button type="button" class="review-action-button" data-review-edit="${item.id}">Edit</button><button type="button" class="review-action-button review-danger-button" data-review-delete="${item.id}">Delete</button></span>`
         : '';
-      return `<div class="review-queue-item"><span>${escapeHtml(analyticsLabel(item.type))}</span><span class="review-queue-details">${escapeHtml(item.status)} · ${escapeHtml(when)}${error}</span>${actions}</div>`;
+      return `<div class="review-queue-item"><span>${escapeHtml(analyticsLabel(item.type))}</span><span class="review-queue-details"><strong>To:</strong> ${escapeHtml(item.channelName)} · <strong>Sends:</strong> ${escapeHtml(when)} · <strong>Covers:</strong> ${escapeHtml(period)} · ${escapeHtml(item.status)}${error}</span>${actions}</div>`;
     }).join('')}`;
   } catch (error) {
     queue.innerHTML = `<span class="review-error">${escapeHtml(error.message || 'Could not load queue.')}</span>`;
@@ -1695,16 +1787,17 @@ async function generateReviewDraft(type) {
   if (!editor || !draft || !status) return;
 
   status.classList.remove('review-error');
-  status.textContent = `Generating ${type} review from current data…`;
+  status.textContent = `Generating ${type} announcement from current data…`;
   try {
     const response = await fetch(`/api/admin/reviews/draft?type=${encodeURIComponent(type)}`, {
       headers: getAuthHeaders(),
     });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.message || 'Could not generate the review.');
+    if (!response.ok) throw new Error(payload.message || 'Could not generate the announcement.');
     currentReviewType = payload.type;
     currentReviewPeriod = payload.period;
     currentReviewScheduledAt = payload.scheduledAt;
+    setReviewChannels(payload.channels, payload.defaultChannelId, payload.defaultChannelId);
     setReviewQueueEditMode();
     draft.value = payload.content;
     editor.hidden = false;
@@ -1713,7 +1806,7 @@ async function generateReviewDraft(type) {
     if (!payload.channelConfigured) {
       status.textContent = 'Draft generated, but the announcement channel is not configured yet.';
     } else if (payload.type === 'weekly') {
-      status.textContent = `Approval queues this for ${sendTime}. The generated statistics will refresh before sending. Add your notes under Highlights or below.`;
+      status.textContent = `Approval queues this for ${sendTime}. Statistics and the reward-source chart will refresh before sending. Add your notes under Highlights or below.`;
     } else {
       status.textContent = `Approval queues this for ${sendTime}.`;
     }
@@ -1721,7 +1814,7 @@ async function generateReviewDraft(type) {
     draft.focus();
   } catch (error) {
     status.classList.add('review-error');
-    status.textContent = error.message || 'Could not generate the review.';
+    status.textContent = error.message || 'Could not generate the announcement.';
   }
 }
 
@@ -1733,14 +1826,20 @@ function initializeAdminReviews() {
   const customForm = document.getElementById('customReviewSchedule');
   const customDateTime = document.getElementById('customReviewDateTime');
   const customSubmit = customForm?.querySelector('button[type="submit"]');
+  const channelSelect = document.getElementById('reviewChannel');
   const status = document.getElementById('reviewStatus');
-  if (!panel || !draft || !sendButton || !customButton || !customForm || !customDateTime || !customSubmit || !status) return;
+  if (!panel || !draft || !sendButton || !customButton || !customForm || !customDateTime || !customSubmit || !channelSelect || !status) return;
 
   if (!panel.dataset.bound) {
     panel.dataset.bound = 'true';
     document.getElementById('generateWeeklyReview')?.addEventListener('click', () => generateReviewDraft('weekly'));
     document.getElementById('generateMonthlyReview')?.addEventListener('click', () => generateReviewDraft('monthly'));
     draft.addEventListener('input', updateReviewCharacterCount);
+    channelSelect.addEventListener('change', () => {
+      currentReviewChannelId = channelSelect.value || null;
+      renderReviewDestinationSummary();
+    });
+    customDateTime.addEventListener('input', () => renderReviewDestinationSummary(customDateTime.value));
     document.getElementById('resetReviewDraft')?.addEventListener('click', () => generateReviewDraft(currentReviewType));
     document.getElementById('cancelReviewQueueEdit')?.addEventListener('click', () => generateReviewDraft(currentReviewType));
     document.getElementById('saveReviewDraft')?.addEventListener('click', async () => {
@@ -1830,9 +1929,10 @@ function initializeAdminReviews() {
           type: item.type,
           since: item.periodSince,
           until: item.periodUntil,
-          timeZone: currentReviewPeriod?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone,
+          timeZone: item.timeZone || currentReviewPeriod?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone,
         };
         currentReviewScheduledAt = item.scheduledAt;
+        setReviewChannels(currentReviewChannels, currentReviewChannelId, item.channelId);
         draft.value = item.content;
         document.getElementById('reviewEditor').hidden = false;
         setReviewQueueEditMode(item);
@@ -1860,6 +1960,7 @@ function initializeAdminReviews() {
     customButton.addEventListener('click', () => {
       customForm.hidden = !customForm.hidden;
       customButton.setAttribute('aria-expanded', String(!customForm.hidden));
+      renderReviewDestinationSummary();
       if (!customForm.hidden) {
         document.getElementById('customReviewTimeZone').textContent = `(${currentReviewPeriod.timeZone})`;
         customDateTime.focus();
@@ -1873,6 +1974,11 @@ function initializeAdminReviews() {
         status.textContent = 'The announcement cannot be empty.';
         return;
       }
+      if (!currentReviewChannelId) {
+        status.classList.add('review-error');
+        status.textContent = 'Choose an announcement channel before queueing.';
+        return;
+      }
       if (editingReviewQueueId) {
         if (!window.confirm('Save these changes to the queued announcement?')) return;
         sendButton.disabled = true;
@@ -1882,7 +1988,7 @@ function initializeAdminReviews() {
           const response = await fetch(`/api/admin/reviews/queue/${editingReviewQueueId}`, {
             method: 'PATCH',
             headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ content }),
+            body: JSON.stringify({ content, channelId: currentReviewChannelId }),
           });
           const payload = await response.json().catch(() => ({}));
           if (!response.ok) throw new Error(payload.message || 'Could not update the announcement.');
@@ -1903,9 +2009,10 @@ function initializeAdminReviews() {
         : currentReviewPeriod
         ? formatReviewTime(currentReviewScheduledAt, currentReviewPeriod.timeZone)
         : 'the standard send time';
+      const channelName = currentReviewChannels.find((channel) => channel.id === currentReviewChannelId)?.name || 'the selected channel';
       const confirmation = hasPlaceholders
-        ? `This draft still contains bracketed placeholders. Approve and queue it for ${scheduledLabel} anyway?`
-        : `Approve and queue this announcement for ${scheduledLabel}?`;
+        ? `This draft still contains bracketed placeholders. Approve and queue it to ${channelName} for ${scheduledLabel} anyway?`
+        : `Approve and queue this announcement to ${channelName} for ${scheduledLabel}?`;
       if (!window.confirm(confirmation)) return;
 
       sendButton.disabled = true;
@@ -1922,12 +2029,13 @@ function initializeAdminReviews() {
             periodSince: currentReviewPeriod?.since,
             periodUntil: currentReviewPeriod?.until,
             scheduledAt: currentReviewScheduledAt,
+            channelId: currentReviewChannelId,
             ...(customTime ? { customDateTime: customTime } : {}),
           }),
         });
         const payload = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(payload.message || 'Could not queue the announcement.');
-        status.textContent = `Approved and queued for ${formatReviewTime(payload.scheduledAt, timeZone)}.`;
+        status.textContent = `Approved and queued to ${channelName} for ${formatReviewTime(payload.scheduledAt, timeZone)}.`;
         if (customTime) {
           customForm.reset();
           customForm.hidden = true;
@@ -8508,7 +8616,12 @@ const dailyQuestDefinitions = [
   },
   {
     key: 'announcementReaction',
-    label: '🤖 React to a new message in <a href="https://discord.com/channels/1014872741846974514/1015076041934520330" target="_blank" rel="noopener noreferrer">#announcements</a> once per day to receive 8 Volts.',
+    label: '🤖 React to a new message in <a href="https://discord.com/channels/1014872741846974514/1015076041934520330" target="_blank" rel="noopener noreferrer">#announcements</a> or another announcement reward channel once per day.',
+    goal: 1,
+  },
+  {
+    key: 'updatesReaction',
+    label: '🤖 React to a new message in <a href="https://discord.com/channels/1014872741846974514/1225077096335015936" target="_blank" rel="noopener noreferrer">#updates</a> once per day to receive 8 Volts.',
     goal: 1,
   },
   {

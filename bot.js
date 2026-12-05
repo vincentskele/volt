@@ -10,6 +10,7 @@ const {
   getZonedParts,
   zonedDateTimeToEpoch,
 } = require('./utils/voiceRewardWindow');
+const { UPDATES_REWARD_CHANNEL_ID, resolveReactionRewardChannelIds } = require('./announcement-config');
 
 /**
  * Capture the last 160 structured console entries for the dashboard.
@@ -738,7 +739,7 @@ const allowedChannels = process.env.MESSAGE_REWARD_CHANNELS
   ? process.env.MESSAGE_REWARD_CHANNELS.split(',').map(id => id.trim())
   : [];
 
-const REACTION_REWARD_CHANNEL = process.env.REACTION_REWARD_CHANNEL || "";
+const REACTION_REWARD_CHANNELS = new Set(resolveReactionRewardChannelIds());
 const MESSAGE_REWARD_AMOUNT = parseInt(process.env.MESSAGE_REWARD_AMOUNT, 10) || 10;
 const MESSAGE_REWARD_LIMIT = parseInt(process.env.MESSAGE_REWARD_LIMIT, 10) || 8;
 const REACTION_REWARD_AMOUNT = parseInt(process.env.REACTION_REWARD_AMOUNT, 10) || 20;
@@ -868,8 +869,9 @@ client.on('messageReactionAdd', async (reaction, user) => {
   if (!reaction.message.guild) return;
   if (!(await userHasAllowedRole(user, reaction.message.guild))) return;
 
-  // Ensure reaction happened in the defined reward channel
-  if (reaction.message.channel.id !== REACTION_REWARD_CHANNEL) return;
+  const channelId = reaction.message.channelId;
+  const isUpdatesReaction = channelId === UPDATES_REWARD_CHANNEL_ID;
+  if (!isUpdatesReaction && !REACTION_REWARD_CHANNELS.has(channelId)) return;
 
   const userId = user.id;
   // Use EST-based date here
@@ -884,7 +886,7 @@ client.on('messageReactionAdd', async (reaction, user) => {
     qualifiesActiveDay: true,
     referenceType: 'discord_message',
     referenceId: reaction.message.id,
-    metadata: { channelId: reaction.message.channel.id, emoji: reaction.emoji.name },
+    metadata: { channelId, emoji: reaction.emoji.name },
   }).catch((error) => console.error('Failed to award reaction XP:', error));
 
   // Get or initialize user data
@@ -898,24 +900,26 @@ client.on('messageReactionAdd', async (reaction, user) => {
   if (userData.date !== today) {
     userData.date = today;
     userData.count = 0;
-    userData.reacted = false; // Reset daily reaction eligibility
-    userData.firstMessage = false; // If needed, though not strictly required for reaction logic
+    userData.reacted = false;
+    userData.reactedInUpdates = false;
+    userData.firstMessageBonusGiven = false;
   }
 
-  // If the user has already received a reaction reward today, deny it
-  if (userData.reacted) {
-    console.log(`⚠️ User ${user.username} already received a reaction reward today.`);
+  const rewardFlag = isUpdatesReaction ? 'reactedInUpdates' : 'reacted';
+  if (userData[rewardFlag]) return;
+  userData[rewardFlag] = true;
+
+  const rewardAmount = isUpdatesReaction ? 8 : REACTION_REWARD_AMOUNT;
+  try {
+    await updateWallet(userId, rewardAmount, { eventType: 'earned', source: 'reaction', metadata: { channelId } });
+  } catch (error) {
+    if (userData.date === today) userData[rewardFlag] = false;
+    saveMessageCounts();
+    console.error('Failed to award reaction Volts:', error);
     return;
   }
-
-  // Grant reward for first reaction of the day
-  userData.reacted = true; // Mark that they have received today's reaction reward
-  userMessageCounts.set(userId, userData);
-  saveMessageCounts(); // Save progress
-
-  // Grant money (assuming updateWallet is your function for adding points)
-  await updateWallet(userId, REACTION_REWARD_AMOUNT, { eventType: 'earned', source: 'reaction' });
-  console.log(`🌟 Given ${REACTION_REWARD_AMOUNT} to ${user.username} for reacting in the reward channel.`);
+  saveMessageCounts();
+  console.log(`🌟 Given ${rewardAmount} to ${user.username} for reacting in a reward channel.`);
 });
 
 // ==========================

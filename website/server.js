@@ -21,6 +21,8 @@ const { registerRpsChallenges } = require('./rps-challenges');
 const { createRpsResults } = require('../utils/rpsResults');
 const { sendChatPage, ensureChatColumn } = require('./chat-pagination');
 const { resolveAnalyticsRange } = require('../analytics-range');
+const { resolveAnnouncementChannels } = require('../announcement-config');
+const { createWeeklyAnalyticsChart, normalizeSources, PALETTE } = require('../weekly-analytics-chart');
 const {
   DEFAULT_TIME_ZONE,
   resolveReviewPeriod,
@@ -42,7 +44,11 @@ const SUBMISSION_EMBED_COLORS = {
 const QUEST_SUBMISSION_CHANNEL_ID = process.env.QUEST_SUBMISSION_CHANNEL_ID || process.env.SUBMISSION_CHANNEL_ID;
 const WEB_ADMIN_EDITS_CHANNEL_ID = process.env.WEB_ADMIN_EDITS_CHANNEL_ID || process.env.SUBMISSION_CHANNEL_ID;
 const ITEM_REDEMPTION_CHANNEL_ID = process.env.ITEM_REDEMPTION_CHANNEL_ID || process.env.SUBMISSION_CHANNEL_ID;
-const ANNOUNCEMENT_CHANNEL_ID = process.env.ANNOUNCEMENT_CHANNEL_ID || process.env.REACTION_REWARD_CHANNEL;
+const {
+  channelIds: ANNOUNCEMENT_CHANNEL_IDS,
+  defaultChannelId: DEFAULT_ANNOUNCEMENT_CHANNEL_ID,
+} = resolveAnnouncementChannels();
+const ANNOUNCEMENT_CHANNEL_ID_SET = new Set(ANNOUNCEMENT_CHANNEL_IDS);
 const REVIEW_TIME_ZONE = process.env.REVIEW_TIME_ZONE || DEFAULT_TIME_ZONE;
 const REVIEW_SEND_HOUR = Number.isInteger(Number(process.env.REVIEW_SEND_HOUR))
   ? Math.min(23, Math.max(0, Number(process.env.REVIEW_SEND_HOUR)))
@@ -123,7 +129,7 @@ async function sendVoltBotMessage(channelId, { content, embeds = [], files = [] 
 
   for (let i = 0; i < files.length; i += 1) {
     const file = files[i];
-    const buffer = await fs.promises.readFile(file.path);
+    const buffer = file.buffer ? Buffer.from(file.buffer) : await fs.promises.readFile(file.path);
     form.append(`files[${i}]`, new Blob([buffer]), file.name);
   }
 
@@ -160,6 +166,47 @@ async function addVoltBotReaction(channelId, messageId, emoji) {
   if (!response.ok) {
     throw new Error(`Discord API reaction add failed (${response.status}): ${await response.text()}`);
   }
+}
+
+let announcementChannelCache = { expiresAt: 0, channels: [] };
+async function getConfiguredAnnouncementChannels() {
+  if (announcementChannelCache.expiresAt > Date.now()) return announcementChannelCache.channels;
+  const channels = await Promise.all(ANNOUNCEMENT_CHANNEL_IDS.map(async (id) => {
+    let channel = client.channels.cache.get(id);
+    if (!channel && VOLT_BOT_TOKEN) {
+      const response = await fetch(`${DISCORD_API_BASE}/channels/${id}`, {
+        headers: { Authorization: `Bot ${VOLT_BOT_TOKEN}` },
+        signal: AbortSignal.timeout(3000),
+      }).catch(() => null);
+      if (response?.ok) channel = await response.json();
+    }
+    const rawName = String(channel?.name || '').trim();
+    return {
+      id,
+      name: rawName ? `#${rawName.replace(/^#/, '')}` : `Configured channel …${id.slice(-4)}`,
+    };
+  }));
+  announcementChannelCache = { channels, expiresAt: Date.now() + (5 * 60 * 1000) };
+  return channels;
+}
+
+function analyticsLabel(value) {
+  return String(value || 'other').replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function buildWeeklyAnalyticsEmbed(period, rewardSources) {
+  const entries = normalizeSources(rewardSources);
+  const markers = ['🟩', '🟦', '🟪', '🟧', '🟥', '🔵', '🟨'];
+  const breakdown = entries.length
+    ? entries.map((entry, index) => `${markers[index % markers.length]} **${analyticsLabel(entry.source)}:** ${entry.amount.toLocaleString('en-US')} Volts`).join('\n')
+    : 'No Volt rewards were recorded during this period.';
+  return {
+    title: 'Weekly analytics · Reward sources',
+    description: `Period: <t:${period.since}:D> – <t:${Math.max(period.since, period.until - 1)}:D>\n\n${breakdown}`,
+    color: 0x2dd4bf,
+    image: { url: 'attachment://weekly-analytics.png' },
+    footer: { text: 'Generated from the same period as this announcement' },
+  };
 }
 
 const app = express();
@@ -204,6 +251,7 @@ const reviewAnnouncementSchemaReady = new Promise((resolve, reject) => {
       status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued', 'sending', 'sent', 'failed')),
       scheduled_at INTEGER NOT NULL,
       custom_schedule INTEGER NOT NULL DEFAULT 0,
+      channel_id TEXT,
       approved_by TEXT NOT NULL,
       approved_at INTEGER NOT NULL,
       sent_at INTEGER,
@@ -226,8 +274,24 @@ const reviewAnnouncementSchemaReady = new Promise((resolve, reject) => {
       if (err) return finish(err);
       db.all('PRAGMA table_info(review_announcements)', (infoError, columns) => {
         if (infoError) return finish(infoError);
-        if (columns.some((column) => column.name === 'custom_schedule')) return finish();
-        db.run('ALTER TABLE review_announcements ADD COLUMN custom_schedule INTEGER NOT NULL DEFAULT 0', finish);
+        const missing = [];
+        if (!columns.some((column) => column.name === 'custom_schedule')) {
+          missing.push('ALTER TABLE review_announcements ADD COLUMN custom_schedule INTEGER NOT NULL DEFAULT 0');
+        }
+        if (!columns.some((column) => column.name === 'channel_id')) {
+          missing.push('ALTER TABLE review_announcements ADD COLUMN channel_id TEXT');
+        }
+        const addNext = () => {
+          const statement = missing.shift();
+          if (statement) return db.run(statement, (alterError) => (alterError ? finish(alterError) : addNext()));
+          if (!DEFAULT_ANNOUNCEMENT_CHANNEL_ID) return finish();
+          return db.run(
+            'UPDATE review_announcements SET channel_id = ? WHERE channel_id IS NULL',
+            [DEFAULT_ANNOUNCEMENT_CHANNEL_ID],
+            finish
+          );
+        };
+        return addNext();
       });
     }
   );
@@ -1003,6 +1067,19 @@ app.post('/api/admin/xp-adjustments', authenticateToken, requireAdmin, async (re
  * Read-only admin analytics. Historical audit tables remain the source of truth;
  * the append-only analytics journal fills gaps going forward.
  */
+function getRewardSources({ since, until }) {
+  return dbAll(
+    `SELECT source, SUM(amount) AS amount FROM (
+       SELECT 'quest' AS source, reward_amount AS amount FROM job_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?
+       UNION ALL SELECT 'x_quest', reward_amount FROM x_quest_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?
+       UNION ALL SELECT 'dao_call', reward_amount FROM dao_call_attendance WHERE rewarded_at >= ? AND rewarded_at < ?
+       UNION ALL SELECT source, amount FROM analytics_events
+         WHERE event_type = 'earned' AND source NOT IN ('quest', 'x_quest', 'dao_call') AND created_at >= ? AND created_at < ?
+     ) GROUP BY source ORDER BY amount DESC`,
+    Array(4).fill([since, until]).flat()
+  );
+}
+
 app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res) => {
   const now = Math.floor(Date.now() / 1000);
   let period;
@@ -1061,16 +1138,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
                (SELECT COALESCE(SUM(purchased_count), 0) FROM raffle_ticket_purchases) AS historicalRafflePurchases`
           : `SELECT 0 AS historicalGiveawayEntries, 0 AS historicalRafflePurchases`
       ),
-      dbAll(
-        `SELECT source, SUM(amount) AS amount FROM (
-           SELECT 'quest' AS source, reward_amount AS amount FROM job_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?
-           UNION ALL SELECT 'x_quest', reward_amount FROM x_quest_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?
-           UNION ALL SELECT 'dao_call', reward_amount FROM dao_call_attendance WHERE rewarded_at >= ? AND rewarded_at < ?
-           UNION ALL SELECT source, amount FROM analytics_events
-             WHERE event_type = 'earned' AND source NOT IN ('quest', 'x_quest', 'dao_call') AND created_at >= ? AND created_at < ?
-         ) GROUP BY source ORDER BY amount DESC`,
-        Array(4).fill([since, until]).flat()
-      ),
+      getRewardSources({ since, until }),
       dbAll(
         `SELECT day, SUM(earned) AS earned, SUM(spent) AS spent FROM (
            SELECT date(completed_at, 'unixepoch') AS day, SUM(reward_amount) AS earned, 0 AS spent
@@ -1200,7 +1268,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
 async function getReviewData(period) {
   const { since, until } = period;
   const rangeParams = [since, until];
-  const [native, journal, redemptions, topMembers] = await Promise.all([
+  const [native, journal, redemptions, topMembers, rewardSources] = await Promise.all([
     dbGet(
       `SELECT
          (SELECT COALESCE(SUM(reward_amount), 0) FROM job_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?) AS questEarned,
@@ -1243,6 +1311,7 @@ async function getReviewData(period) {
        GROUP BY activity.userID ORDER BY actions DESC LIMIT 3`,
       Array(5).fill(rangeParams).flat()
     ),
+    getRewardSources({ since, until }),
   ]);
 
   const named = await Promise.all(topMembers.map(async (member) => ({
@@ -1259,6 +1328,7 @@ async function getReviewData(period) {
     giveawayEntries: Number(journal.giveawayEntries),
     raffleTickets: Number(journal.raffleTickets),
     topMembers: named,
+    rewardSources: rewardSources.map((row) => ({ source: row.source, amount: Number(row.amount) })),
   };
 }
 
@@ -1269,13 +1339,16 @@ app.get('/api/admin/reviews/draft', authenticateToken, requireAdmin, async (req,
     const data = await getReviewData(period);
     const content = buildReviewTemplate(period.type, period, data);
     const scheduledAt = resolveNextReviewSend(period.type, now, REVIEW_SCHEDULE);
+    const channels = await getConfiguredAnnouncementChannels();
     return res.json({
       type: period.type,
       period,
       data,
       content,
       scheduledAt,
-      channelConfigured: Boolean(ANNOUNCEMENT_CHANNEL_ID),
+      channels,
+      defaultChannelId: DEFAULT_ANNOUNCEMENT_CHANNEL_ID,
+      channelConfigured: channels.length > 0,
     });
   } catch (error) {
     const status = error.message.includes('must be weekly') ? 400 : 500;
@@ -1284,16 +1357,49 @@ app.get('/api/admin/reviews/draft', authenticateToken, requireAdmin, async (req,
   }
 });
 
+app.get('/api/admin/reviews/chart-preview', authenticateToken, requireAdmin, async (req, res) => {
+  const since = Number(req.query.since);
+  const until = Number(req.query.until);
+  if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until)
+      || since <= 0 || until <= since || until - since > 8 * 86400) {
+    return res.status(400).json({ message: 'Choose a valid weekly announcement period.' });
+  }
+
+  try {
+    const sources = normalizeSources(await getRewardSources({ since, until }));
+    const png = createWeeklyAnalyticsChart(sources);
+    res.set('Cache-Control', 'no-store');
+    return res.json({
+      image: `data:image/png;base64,${png.toString('base64')}`,
+      sources: sources.map((entry, index) => ({
+        label: analyticsLabel(entry.source),
+        amount: entry.amount,
+        color: `rgb(${PALETTE[index % PALETTE.length].join(', ')})`,
+      })),
+    });
+  } catch (error) {
+    console.error('Failed to load weekly announcement chart preview:', error);
+    return res.status(500).json({ message: 'Could not load the reward-source chart.' });
+  }
+});
+
 app.get('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req, res) => {
   try {
     await reviewAnnouncementSchemaReady;
     const rows = await dbAll(
       `SELECT id, type, period_since AS periodSince, period_until AS periodUntil, content,
-              status, scheduled_at AS scheduledAt, sent_at AS sentAt, message_id AS messageId, last_error AS lastError
+              status, scheduled_at AS scheduledAt, sent_at AS sentAt, message_id AS messageId,
+              channel_id AS channelId, last_error AS lastError
        FROM review_announcements
        ORDER BY created_at DESC LIMIT 12`
     );
-    return res.json({ announcements: rows, timeZone: REVIEW_TIME_ZONE });
+    const channels = await getConfiguredAnnouncementChannels();
+    const channelNames = new Map(channels.map((channel) => [channel.id, channel.name]));
+    const announcements = rows.map((row) => ({
+      ...row,
+      channelName: channelNames.get(row.channelId) || (row.channelId ? `Configured channel …${row.channelId.slice(-4)}` : 'No channel'),
+    }));
+    return res.json({ announcements, channels, defaultChannelId: DEFAULT_ANNOUNCEMENT_CHANNEL_ID, timeZone: REVIEW_TIME_ZONE });
   } catch (error) {
     console.error('Failed to load review announcement queue:', error);
     return res.status(500).json({ message: 'Could not load the announcement queue.' });
@@ -1367,11 +1473,15 @@ app.delete('/api/admin/reviews/drafts/:slot', authenticateToken, requireAdmin, a
 app.post('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req, res) => {
   const content = String(req.body?.content || '').trim();
   const type = String(req.body?.type || 'weekly');
+  const channelId = String(req.body?.channelId || DEFAULT_ANNOUNCEMENT_CHANNEL_ID || '').trim();
   if (!['weekly', 'monthly'].includes(type)) return res.status(400).json({ message: 'Invalid review type.' });
   if (!content) return res.status(400).json({ message: 'Announcement cannot be empty.' });
   if (content.length > 2000) return res.status(400).json({ message: 'Announcement must be 2,000 characters or fewer.' });
-  if (!ANNOUNCEMENT_CHANNEL_ID) {
-    return res.status(503).json({ message: 'Set ANNOUNCEMENT_CHANNEL_ID or REACTION_REWARD_CHANNEL before sending.' });
+  if (!ANNOUNCEMENT_CHANNEL_IDS.length) {
+    return res.status(503).json({ message: 'Set ANNOUNCEMENT_CHANNEL_IDS before sending.' });
+  }
+  if (!ANNOUNCEMENT_CHANNEL_ID_SET.has(channelId)) {
+    return res.status(400).json({ message: 'Choose one of the configured announcement channels.' });
   }
 
   try {
@@ -1402,13 +1512,13 @@ app.post('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req
     }
     const result = await dbRunWithChanges(
       `INSERT INTO review_announcements
-       (type, period_since, period_until, content, scheduled_at, approved_by, approved_at, custom_schedule)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?
+       (type, period_since, period_until, content, scheduled_at, approved_by, approved_at, custom_schedule, channel_id)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
        WHERE NOT EXISTS (
          SELECT 1 FROM review_announcements
          WHERE type = ? AND period_since = ? AND status IN ('queued', 'sending', 'sent')
        )`,
-      [type, period.since, period.until, content, scheduledAt, req.user.userId, now, Number(customSchedule), type, period.since]
+      [type, period.since, period.until, content, scheduledAt, req.user.userId, now, Number(customSchedule), channelId, type, period.since]
     );
     if (!result.changes) {
       return res.status(409).json({ message: `This ${type} period already has a queued or sent announcement.` });
@@ -1416,8 +1526,9 @@ app.post('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req
     await logAdminChange(req.user.userId, `${type === 'weekly' ? 'Weekly' : 'Monthly'} review queued`, [
       `Queue entry: ${result.lastID}`,
       `Scheduled: ${new Date(scheduledAt * 1000).toISOString()}`,
+      `Channel: ${channelId}`,
     ]);
-    return res.status(201).json({ message: 'Announcement approved and queued.', id: result.lastID, scheduledAt });
+    return res.status(201).json({ message: 'Announcement approved and queued.', id: result.lastID, scheduledAt, channelId });
   } catch (error) {
     console.error('Failed to queue review announcement:', error);
     return res.status(500).json({ message: 'Could not queue the announcement.' });
@@ -1427,9 +1538,13 @@ app.post('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req
 app.patch('/api/admin/reviews/queue/:id', authenticateToken, requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   const content = String(req.body?.content || '').trim();
+  const channelId = String(req.body?.channelId || '').trim();
   if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Invalid announcement ID.' });
   if (!content) return res.status(400).json({ message: 'Announcement cannot be empty.' });
   if (content.length > 2000) return res.status(400).json({ message: 'Announcement must be 2,000 characters or fewer.' });
+  if (!ANNOUNCEMENT_CHANNEL_ID_SET.has(channelId)) {
+    return res.status(400).json({ message: 'Choose one of the configured announcement channels.' });
+  }
   try {
     await reviewAnnouncementSchemaReady;
     const announcement = await dbGet(`SELECT id, type, status FROM review_announcements WHERE id = ?`, [id]);
@@ -1439,8 +1554,8 @@ app.patch('/api/admin/reviews/queue/:id', authenticateToken, requireAdmin, async
       return res.status(400).json({ message: 'Keep the generated statistics and Highlights heading so the final counts can be refreshed before sending.' });
     }
     const result = await dbRunWithChanges(
-      `UPDATE review_announcements SET content = ?, last_error = NULL WHERE id = ? AND status = 'queued'`,
-      [content, id]
+      `UPDATE review_announcements SET content = ?, channel_id = ?, last_error = NULL WHERE id = ? AND status = 'queued'`,
+      [content, channelId, id]
     );
     if (!result.changes) return res.status(409).json({ message: 'This announcement is no longer queued.' });
     await logAdminChange(req.user.userId, `Review announcement edited (#${id})`, ['Queued content updated']);
@@ -3563,7 +3678,7 @@ async function logAdminChange(adminId, title, lines = []) {
 
 let reviewQueueWorkerRunning = false;
 async function processReviewAnnouncementQueue() {
-  if (reviewQueueWorkerRunning || !ANNOUNCEMENT_CHANNEL_ID) return;
+  if (reviewQueueWorkerRunning || !ANNOUNCEMENT_CHANNEL_IDS.length) return;
   reviewQueueWorkerRunning = true;
   try {
     await reviewAnnouncementSchemaReady;
@@ -3584,15 +3699,24 @@ async function processReviewAnnouncementQueue() {
       if (!claim.changes) continue;
 
       try {
+        const channelId = announcement.channel_id || DEFAULT_ANNOUNCEMENT_CHANNEL_ID;
+        if (!ANNOUNCEMENT_CHANNEL_ID_SET.has(channelId)) {
+          throw new Error('The selected announcement channel is no longer configured.');
+        }
         let content = announcement.content;
+        const embeds = [];
+        const files = [];
         if (announcement.type === 'weekly') {
-          const data = await getReviewData({ since: announcement.period_since, until: announcement.period_until });
+          const period = { since: announcement.period_since, until: announcement.period_until };
+          const data = await getReviewData(period);
           content = refreshReviewMetrics(content, data);
           if (!content || content.length > 2000) {
             throw new Error('Weekly announcement is missing its statistics section or exceeds 2,000 characters after refreshing counts.');
           }
+          embeds.push(buildWeeklyAnalyticsEmbed(period, data.rewardSources));
+          files.push({ name: 'weekly-analytics.png', buffer: createWeeklyAnalyticsChart(data.rewardSources) });
         }
-        const message = await sendVoltBotMessage(ANNOUNCEMENT_CHANNEL_ID, { content });
+        const message = await sendVoltBotMessage(channelId, { content, embeds, files });
         const sentAt = Math.floor(Date.now() / 1000);
         await dbRun(
           `UPDATE review_announcements
@@ -3602,7 +3726,7 @@ async function processReviewAnnouncementQueue() {
         await logAdminChange(
           announcement.approved_by,
           `${announcement.type === 'weekly' ? 'Weekly' : 'Monthly'} review announced`,
-          [`Queue entry: ${announcement.id}`, `Discord message: ${message.id}`, `Channel: ${ANNOUNCEMENT_CHANNEL_ID}`]
+          [`Queue entry: ${announcement.id}`, `Discord message: ${message.id}`, `Channel: ${channelId}`]
         );
       } catch (error) {
         console.error(`Failed to send queued review announcement #${announcement.id}:`, error);
@@ -3903,6 +4027,10 @@ app.get('/api/auto-quests/progress', authenticateToken, async (req, res) => {
       },
       announcementReaction: {
         current: messageData?.date === today && messageData?.reacted ? 1 : 0,
+        goal: 1,
+      },
+      updatesReaction: {
+        current: messageData?.date === today && messageData?.reactedInUpdates ? 1 : 0,
         goal: 1,
       },
       rpsWins: {

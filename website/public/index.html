@@ -350,7 +350,7 @@
     <button class="btn admin-toggle" data-target="adminRedemptionsPanel"><span class="btn-icon-content"><i class="fa-solid fa-receipt" aria-hidden="true"></i><span>Item Redmption</span></span></button>
     <button class="btn admin-toggle" data-target="adminCallAttendancePanel"><span class="btn-icon-content"><i class="fa-solid fa-headset" aria-hidden="true"></i><span>Call Attendance</span></span></button>
     <button class="btn admin-toggle" data-target="adminAnalyticsPanel"><span class="btn-icon-content"><i class="fa-solid fa-chart-line" aria-hidden="true"></i><span>Analytics</span></span></button>
-    <button class="btn admin-toggle" data-target="adminReviewsPanel"><span class="btn-icon-content"><i class="fa-solid fa-bullhorn" aria-hidden="true"></i><span>Reviews</span></span></button>
+    <button class="btn admin-toggle" data-target="adminReviewsPanel"><span class="btn-icon-content"><i class="fa-solid fa-bullhorn" aria-hidden="true"></i><span>Announcements</span></span></button>
     <button class="btn admin-toggle" data-target="adminChatReportsPanel">DM Reports</button>
   </div>
 
@@ -482,10 +482,10 @@
   <div id="adminReviewsPanel" class="admin-panel" style="display: none;">
     <div class="review-heading">
       <div>
-        <h3>📣 Weekly &amp; Monthly Reviews</h3>
-        <p class="analytics-muted">Weekly reviews close at 12:00 a.m. Saturday and go out Monday after approval. Monthly reviews cover a named calendar month.</p>
+        <h3>📣 Weekly &amp; Monthly Announcements</h3>
+        <p class="analytics-muted">Weekly announcements close at 12:00 a.m. Saturday and go out Monday after approval. Monthly announcements cover a named calendar month.</p>
       </div>
-      <div class="review-type-controls" role="group" aria-label="Review type">
+      <div class="review-type-controls" role="group" aria-label="Announcement type">
         <button id="generateWeeklyReview" type="button" class="btn">Weekly</button>
         <button id="generateMonthlyReview" type="button" class="btn">Monthly</button>
       </div>
@@ -495,7 +495,7 @@
         <label class="review-editor-label" for="reviewDraft">Announcement draft</label>
         <div class="review-draft-controls">
           <label for="reviewDraftSlot">Save slot</label>
-          <select id="reviewDraftSlot" aria-label="Review draft save slot">
+          <select id="reviewDraftSlot" aria-label="Announcement draft save slot">
             <option value="1">Slot 1 — empty</option>
             <option value="2">Slot 2 — empty</option>
             <option value="3">Slot 3 — empty</option>
@@ -505,6 +505,11 @@
           <button id="clearReviewDraft" type="button" class="review-action-button review-danger-button">Clear slot</button>
           <button id="resetReviewDraft" type="button" class="review-action-button">Reset draft</button>
         </div>
+      </div>
+      <div class="review-delivery-panel">
+        <label for="reviewChannel">Destination channel</label>
+        <select id="reviewChannel" aria-describedby="reviewDestinationSummary"></select>
+        <div id="reviewDestinationSummary" class="review-destination-summary" aria-live="polite"></div>
       </div>
       <textarea id="reviewDraft" maxlength="2000" spellcheck="true"></textarea>
       <div class="review-footer">
@@ -520,6 +525,15 @@
         <input id="customReviewDateTime" type="datetime-local" required>
         <button type="submit" class="confirm-button">Approve &amp; Queue</button>
       </form>
+      <section id="reviewChartPreview" class="analytics-card review-chart-preview" aria-labelledby="reviewChartTitle" hidden>
+        <h4 id="reviewChartTitle">Weekly reward sources</h4>
+        <p class="analytics-muted" id="reviewChartPeriod"></p>
+        <p class="analytics-muted" id="reviewChartStatus" role="status"></p>
+        <div class="review-chart-content" id="reviewChartContent" hidden>
+          <img id="reviewChartImage" width="640" height="400" alt="Doughnut chart of Volts earned by reward source">
+          <ul id="reviewChartLegend"></ul>
+        </div>
+      </section>
     </div>
     <p id="reviewStatus" class="review-status" aria-live="polite">Choose Weekly or Monthly to generate a draft.</p>
     <div id="reviewQueue" class="review-queue" aria-live="polite"></div>
@@ -762,7 +776,8 @@
         <li>🎁 User's first message of the day receives a bonus of 8 Vol<span style="margin-left: -2px;"></span>ts.</li>
         <li>💬 Send up to 16 messages in <a href="https://discord.com/channels/1014872741846974514/1015078531526574141">#robo-chat</a>
           to get charged up 1 Vol<span style="margin-left: -2px;"></span>t per message.</li>
-        <li>🤖 React to a new message in <a href="https://discord.com/channels/1014872741846974514/1015076041934520330">#announcements</a> once per day to receive 8 Vol<span style="margin-left: -2px;"></span>ts.</li>
+        <li>🤖 React to a new message in <a href="https://discord.com/channels/1014872741846974514/1015076041934520330">#announcements</a> or another announcement reward channel once per day.</li>
+        <li>🤖 React to a new message in <a href="https://discord.com/channels/1014872741846974514/1225077096335015936">#updates</a> once per day to receive 8 Volts.</li>
         <li>🪨 Use <code>/rps</code> to play rock paper sissors. First 3 wins of the day get a bonus 8 Volts.</li>
       </ul>
     </div>

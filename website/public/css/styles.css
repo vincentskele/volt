@@ -4583,6 +4583,39 @@ header h1 {
 }
 .review-editor-toolbar { justify-content: space-between; margin-bottom: 8px; }
 .review-footer { flex-wrap: wrap; }
+.review-delivery-panel {
+  display: grid;
+  grid-template-columns: minmax(170px, 240px) 1fr;
+  align-items: end;
+  gap: 6px 14px;
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid rgba(45, 212, 191, .28);
+  border-radius: 9px;
+  background: rgba(15, 23, 42, .55);
+  text-align: left;
+}
+.review-delivery-panel > label { color: #e5e7eb; font-weight: 700; }
+#reviewChannel {
+  grid-column: 1;
+  padding: 8px 9px;
+  border: 1px solid rgba(148, 163, 184, .35);
+  border-radius: 6px;
+  color: #f8fafc;
+  background: #111827;
+}
+.review-destination-summary {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  padding: 8px 12px;
+  border-radius: 7px;
+  background: rgba(45, 212, 191, .08);
+  color: #cbd5e1;
+  line-height: 1.5;
+}
 #customReviewSchedule:not([hidden]) {
   display: flex;
   align-items: center;
@@ -4627,6 +4660,17 @@ header h1 {
   font: 0.95rem/1.45 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 .review-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 10px; }
+.review-chart-preview { margin-top: 16px; text-align: left; }
+.review-chart-content:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+}
+#reviewChartImage { display: block; width: min(100%, 320px); height: auto; border-radius: 8px; }
+#reviewChartLegend { margin: 0; padding: 0; list-style: none; }
+#reviewChartLegend li { display: flex; align-items: center; gap: 8px; margin: 5px 0; }
+.review-chart-swatch { flex: 0 0 12px; height: 12px; border-radius: 3px; }
 .review-status { min-height: 1.4em; margin: 12px 0 0; color: #2dd4bf; }
 .review-status.review-error { color: #fca5a5; }
 .review-queue { margin-top: 14px; text-align: left; }
@@ -4650,6 +4694,8 @@ header h1 {
   .review-draft-controls { width: 100%; }
   .review-queue-item { align-items: flex-start; flex-direction: column; }
   .review-queue-details { flex-basis: auto; text-align: left; }
+  .review-delivery-panel { grid-template-columns: 1fr; }
+  .review-destination-summary { grid-column: 1; grid-row: auto; }
 }
 
 .analytics-heading {

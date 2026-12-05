@@ -96,3 +96,15 @@ npm run xp:backfill -- --apply --cutoff <cutoff-from-dry-run>
 
 Set `VOLT_DB_PATH` to target a non-default database. Back up the database before applying a production backfill. Repeating the same apply is safe: source-compatible idempotency keys prevent duplicate XP.
 
+## Announcement and reaction channels
+
+Use comma-separated Discord channel IDs for announcements and reaction rewards. The admin dashboard resolves these IDs to channel names.
+
+```env
+ANNOUNCEMENT_CHANNEL_IDS=111111111111111111,222222222222222222
+ANNOUNCEMENT_DEFAULT_CHANNEL_ID=111111111111111111
+REACTION_REWARD_CHANNELS=111111111111111111,333333333333333333
+```
+
+The legacy singular `ANNOUNCEMENT_CHANNEL_ID` and `REACTION_REWARD_CHANNEL` settings remain supported. If no announcement channel is set, announcement destinations fall back to the configured reaction reward channels.
+

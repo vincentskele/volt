@@ -84,9 +84,11 @@ test('template fills live metrics and leaves clear manual sections', () => {
   });
 
   assert.match(content, /12 active members/);
+  assert.match(content, /Weekly Announcement/);
   assert.match(content, /450 Volts earned/);
   assert.match(content, /RoboVincent — 9 actions/);
   assert.match(content, /\*\*Highlights\*\*/);
   assert.match(content, /\[Add the biggest wins/);
+  assert.doesNotMatch(content, /react below/i);
   assert.ok(content.length <= 2000);
 });

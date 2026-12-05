@@ -162,7 +162,7 @@ function refreshReviewMetrics(content, data) {
 }
 
 function buildReviewTemplate(type, period, data) {
-  const title = type === 'weekly' ? 'Weekly Review' : 'Monthly Review';
+  const title = type === 'weekly' ? 'Weekly Announcement' : 'Monthly Announcement';
   const timeZone = period.timeZone || DEFAULT_TIME_ZONE;
   const periodEnd = Math.max(period.since, period.until - 1);
   const dateLabel = type === 'monthly'
@@ -182,9 +182,7 @@ ${buildReviewMetrics(data)}
 • [Recognize a member or contribution]
 
 **Coming up**
-• [Add next ${type === 'weekly' ? "week's" : "month's"} events, quests, or priorities]
-
-React below to join the conversation!`;
+• [Add next ${type === 'weekly' ? "week's" : "month's"} events, quests, or priorities]`;
 }
 
 module.exports = {
