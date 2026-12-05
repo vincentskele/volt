@@ -51,6 +51,8 @@
   let currentReviewType = 'weekly';
   let currentReviewPeriod = null;
   let currentReviewScheduledAt = null;
+  let currentReviewDefaultScheduledAt = null;
+  let currentReviewDefaultPeriod = null;
   let currentReviewDrafts = [];
   let currentReviewQueue = [];
   let currentReviewChannels = [];
@@ -1748,6 +1750,8 @@ async function loadReviewDraftSlots(type = currentReviewType) {
   if (!response.ok) throw new Error(payload.message || 'Could not load saved drafts.');
   if (type === currentReviewType) {
     currentReviewDrafts = payload.drafts || [];
+    currentReviewDefaultScheduledAt = payload.scheduledAt;
+    currentReviewDefaultPeriod = payload.period;
     renderReviewDraftSlots();
   }
 }
@@ -1796,7 +1800,9 @@ async function generateReviewDraft(type) {
     if (!response.ok) throw new Error(payload.message || 'Could not generate the announcement.');
     currentReviewType = payload.type;
     currentReviewPeriod = payload.period;
+    currentReviewDefaultPeriod = payload.period;
     currentReviewScheduledAt = payload.scheduledAt;
+    currentReviewDefaultScheduledAt = payload.scheduledAt;
     setReviewChannels(payload.channels, payload.defaultChannelId, payload.defaultChannelId);
     setReviewQueueEditMode();
     draft.value = payload.content;
@@ -1883,10 +1889,10 @@ function initializeAdminReviews() {
         return;
       }
       draft.value = saved.content;
-      if (saved.periodSince && saved.periodUntil) {
-        currentReviewPeriod = { ...currentReviewPeriod, since: saved.periodSince, until: saved.periodUntil };
-      }
-      if (saved.scheduledAt) currentReviewScheduledAt = saved.scheduledAt;
+      currentReviewPeriod = saved.periodSince && saved.periodUntil
+        ? { ...currentReviewDefaultPeriod, since: saved.periodSince, until: saved.periodUntil }
+        : currentReviewDefaultPeriod;
+      currentReviewScheduledAt = currentReviewDefaultScheduledAt;
       setReviewQueueEditMode();
       updateReviewCharacterCount();
       status.classList.remove('review-error');
@@ -2010,9 +2016,10 @@ function initializeAdminReviews() {
         ? formatReviewTime(currentReviewScheduledAt, currentReviewPeriod.timeZone)
         : 'the standard send time';
       const channelName = currentReviewChannels.find((channel) => channel.id === currentReviewChannelId)?.name || 'the selected channel';
+      const coveredPeriod = formatReviewPeriod(currentReviewPeriod, timeZone);
       const confirmation = hasPlaceholders
-        ? `This draft still contains bracketed placeholders. Approve and queue it to ${channelName} for ${scheduledLabel} anyway?`
-        : `Approve and queue this announcement to ${channelName} for ${scheduledLabel}?`;
+        ? `This draft still contains bracketed placeholders. Approve and queue it to ${channelName} for ${scheduledLabel} anyway?\n\nCovers ${coveredPeriod}.`
+        : `Approve and queue this announcement to ${channelName} for ${scheduledLabel}?\n\nCovers ${coveredPeriod}.`;
       if (!window.confirm(confirmation)) return;
 
       sendButton.disabled = true;
@@ -2034,7 +2041,15 @@ function initializeAdminReviews() {
           }),
         });
         const payload = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(payload.message || 'Could not queue the announcement.');
+        if (!response.ok) {
+          if (response.status === 409 && Number.isSafeInteger(payload.scheduledAt)) {
+            currentReviewScheduledAt = payload.scheduledAt;
+            currentReviewDefaultScheduledAt = payload.scheduledAt;
+            renderReviewDestinationSummary();
+            throw new Error(`The send time changed to ${formatReviewTime(payload.scheduledAt, timeZone)}. Approve again to use this time.`);
+          }
+          throw new Error(payload.message || 'Could not queue the announcement.');
+        }
         status.textContent = `Approved and queued to ${channelName} for ${formatReviewTime(payload.scheduledAt, timeZone)}.`;
         if (customTime) {
           customForm.reset();

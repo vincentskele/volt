@@ -525,17 +525,17 @@
         <input id="customReviewDateTime" type="datetime-local" required>
         <button type="submit" class="confirm-button">Approve &amp; Queue</button>
       </form>
-      <section id="reviewChartPreview" class="analytics-card review-chart-preview" aria-labelledby="reviewChartTitle" hidden>
-        <h4 id="reviewChartTitle">Weekly reward sources</h4>
-        <p class="analytics-muted" id="reviewChartPeriod"></p>
-        <p class="analytics-muted" id="reviewChartStatus" role="status"></p>
-        <div class="review-chart-content" id="reviewChartContent" hidden>
-          <img id="reviewChartImage" width="640" height="400" alt="Doughnut chart of Volts earned by reward source">
-          <ul id="reviewChartLegend"></ul>
-        </div>
-      </section>
     </div>
     <p id="reviewStatus" class="review-status" aria-live="polite">Choose Weekly or Monthly to generate a draft.</p>
+    <section id="reviewChartPreview" class="analytics-card review-chart-preview" aria-labelledby="reviewChartTitle" hidden>
+      <h4 id="reviewChartTitle">Weekly reward sources</h4>
+      <p class="analytics-muted" id="reviewChartPeriod"></p>
+      <p class="analytics-muted" id="reviewChartStatus" role="status"></p>
+      <div class="review-chart-content" id="reviewChartContent" hidden>
+        <img id="reviewChartImage" width="640" height="400" alt="Doughnut chart of Volts earned by reward source">
+        <ul id="reviewChartLegend"></ul>
+      </div>
+    </section>
     <div id="reviewQueue" class="review-queue" aria-live="polite"></div>
   </div>
   <button class="back-button"><span class="btn-icon-content"><i class="fa-solid fa-house" aria-hidden="true"></i><span>Home</span></span></button>

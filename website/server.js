@@ -1417,7 +1417,13 @@ app.get('/api/admin/reviews/drafts', authenticateToken, requireAdmin, async (req
        FROM review_drafts WHERE type = ? ORDER BY slot`,
       [type]
     );
-    return res.json({ type, drafts });
+    const now = Math.floor(Date.now() / 1000);
+    return res.json({
+      type,
+      drafts,
+      period: resolveReviewPeriod(type, now, REVIEW_SCHEDULE),
+      scheduledAt: resolveNextReviewSend(type, now, REVIEW_SCHEDULE),
+    });
   } catch (error) {
     console.error('Failed to load review drafts:', error);
     return res.status(500).json({ message: 'Could not load saved drafts.' });
@@ -1490,10 +1496,12 @@ app.post('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req
     const currentPeriod = resolveReviewPeriod(type, now, REVIEW_SCHEDULE);
     const requestedSince = Number(req.body?.periodSince);
     const requestedUntil = Number(req.body?.periodUntil);
-    const period = Number.isInteger(requestedSince) && Number.isInteger(requestedUntil)
-      && requestedSince > 0 && requestedUntil > requestedSince
-      ? { since: requestedSince, until: requestedUntil }
-      : currentPeriod;
+    const hasPeriod = req.body?.periodSince != null || req.body?.periodUntil != null;
+    if (hasPeriod && (!Number.isSafeInteger(requestedSince) || !Number.isSafeInteger(requestedUntil)
+        || requestedSince <= 0 || requestedUntil <= requestedSince)) {
+      return res.status(400).json({ message: 'The draft has an invalid reporting period.' });
+    }
+    const period = hasPeriod ? { since: requestedSince, until: requestedUntil } : currentPeriod;
     const customSchedule = Object.hasOwn(req.body || {}, 'customDateTime');
     const scheduledAt = customSchedule
       ? resolveCustomReviewSend(req.body.customDateTime, REVIEW_TIME_ZONE)
@@ -1501,10 +1509,19 @@ app.post('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req
     if (customSchedule && (scheduledAt === null || scheduledAt <= now)) {
       return res.status(400).json({ message: `Choose a valid future date and time in ${REVIEW_TIME_ZONE}.` });
     }
+    if (!customSchedule && req.body?.scheduledAt != null && req.body.scheduledAt !== scheduledAt) {
+      return res.status(409).json({
+        message: 'The send time changed. Review the updated time and approve again.',
+        scheduledAt,
+      });
+    }
     if (type === 'weekly') {
-      if (requestedSince !== currentPeriod.since || requestedUntil !== currentPeriod.until
-          || (!customSchedule && req.body?.scheduledAt !== scheduledAt)) {
-        return res.status(409).json({ message: 'The weekly send slot changed. Generate a fresh draft before approving.' });
+      // A saved announcement can cover an earlier week, independently of its send date.
+      const coveredWeek = period.until <= currentPeriod.until
+        ? resolveReviewPeriod('weekly', period.until, REVIEW_SCHEDULE)
+        : null;
+      if (coveredWeek?.since !== period.since || coveredWeek?.until !== period.until) {
+        return res.status(400).json({ message: 'The draft must cover a Saturday-through-Friday reporting week.' });
       }
       if (!refreshReviewMetrics(content, {})) {
         return res.status(400).json({ message: 'Keep the generated statistics and Highlights heading so the counts can be refreshed before sending.' });
@@ -1523,7 +1540,7 @@ app.post('/api/admin/reviews/queue', authenticateToken, requireAdmin, async (req
     if (!result.changes) {
       return res.status(409).json({ message: `This ${type} period already has a queued or sent announcement.` });
     }
-    await logAdminChange(req.user.userId, `${type === 'weekly' ? 'Weekly' : 'Monthly'} review queued`, [
+    void logAdminChange(req.user.userId, `${type === 'weekly' ? 'Weekly' : 'Monthly'} review queued`, [
       `Queue entry: ${result.lastID}`,
       `Scheduled: ${new Date(scheduledAt * 1000).toISOString()}`,
       `Channel: ${channelId}`,
