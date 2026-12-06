@@ -1271,7 +1271,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
 async function getReviewData(period) {
   const { since, until } = period;
   const rangeParams = [since, until];
-  const [native, journal, redemptions, topMembers, rewardSources] = await Promise.all([
+  const [native, journal, redemptions, topMembers, rewardSources, trivia] = await Promise.all([
     dbGet(
       `SELECT
          (SELECT COALESCE(SUM(reward_amount), 0) FROM job_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?) AS questEarned,
@@ -1315,12 +1315,18 @@ async function getReviewData(period) {
       Array(5).fill(rangeParams).flat()
     ),
     getRewardSources({ since, until }),
+    getTriviaAnalytics(db, period),
   ]);
 
-  const named = await Promise.all(topMembers.map(async (member) => ({
-    ...member,
-    displayName: await resolveUsername(member.userID),
-  })));
+  const topTriviaWins = trivia.winners[0]?.wins ?? 0;
+  const triviaLeaders = trivia.winners.filter((winner) => winner.wins === topTriviaWins);
+  const [namedMembers, namedTrivia] = await Promise.all([
+    Promise.all(topMembers.map(async (member) => ({
+      ...member,
+      displayName: await resolveUsername(member.userID),
+    }))),
+    resolveAnalyticsNames([], [], triviaLeaders.slice(0, 3)),
+  ]);
   return {
     activeMembers: Number(native.activeMembers),
     earned: Number(native.questEarned) + Number(native.xQuestEarned) + Number(native.callEarned) + Number(journal.earned),
@@ -1330,7 +1336,9 @@ async function getReviewData(period) {
     redemptions: Number(redemptions.count),
     giveawayEntries: Number(journal.giveawayEntries),
     raffleTickets: Number(journal.raffleTickets),
-    topMembers: named,
+    topMembers: namedMembers,
+    triviaLeaders: namedTrivia.triviaWinners,
+    additionalTriviaLeaders: triviaLeaders.length - namedTrivia.triviaWinners.length,
     rewardSources: rewardSources.map((row) => ({ source: row.source, amount: Number(row.amount) })),
   };
 }

@@ -59,10 +59,24 @@ test('refreshing queued metrics preserves the approved community notes', () => {
   const period = resolveReviewPeriod('weekly', NOW);
   const draft = buildReviewTemplate('weekly', period, { activeMembers: 2 })
     .replace('[Add the biggest wins, launches, or community moments]', 'Solarian Saturdays recap');
-  const refreshed = refreshReviewMetrics(draft, { activeMembers: 17, topMembers: [{ username: 'Sol', actions: 5 }] });
+  const refreshed = refreshReviewMetrics(draft, {
+    activeMembers: 17,
+    topMembers: [{ username: 'Sol', actions: 5 }],
+    triviaLeaders: [{ displayName: 'Nova', wins: 1 }],
+  });
   assert.match(refreshed, /17 active members/);
   assert.match(refreshed, /Sol — 5 actions/);
+  assert.match(refreshed, /Nova — 1 win\n/);
   assert.equal(refreshed.slice(refreshed.indexOf('**Highlights**')), draft.slice(draft.indexOf('**Highlights**')));
+});
+
+test('monthly template shows tied trivia winners for its reporting period', () => {
+  const period = resolveReviewPeriod('monthly', NOW);
+  const content = buildReviewTemplate('monthly', period, {
+    triviaLeaders: [{ displayName: 'Nova', wins: 4 }, { displayName: 'Sol', wins: 4 }],
+  });
+  assert.match(content, /Monthly Announcement — November 2026/);
+  assert.match(content, /Nova, Sol — 4 wins each \(tied\)/);
 });
 
 test('review type is validated', () => {

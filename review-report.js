@@ -138,6 +138,14 @@ function buildReviewMetrics(data) {
   const memberLines = topMembers.length
     ? topMembers.map((member, index) => `${index + 1}. ${member.displayName || member.username || member.userID} — ${formatNumber(member.actions)} actions`).join('\n')
     : 'No member activity recorded yet.';
+  const triviaLeaders = data.triviaLeaders || [];
+  const additionalTriviaLeaders = data.additionalTriviaLeaders || 0;
+  const triviaNames = triviaLeaders.map((winner) => winner.displayName || winner.userID);
+  if (additionalTriviaLeaders) triviaNames.push(`${formatNumber(additionalTriviaLeaders)} more`);
+  const triviaWins = triviaLeaders[0]?.wins;
+  const triviaLine = triviaLeaders.length
+    ? `${triviaNames.join(', ')} — ${formatNumber(triviaWins)} ${triviaWins === 1 ? 'win' : 'wins'}${triviaNames.length > 1 ? ' each (tied)' : ''}`
+    : 'No trivia wins recorded for this period.';
 
   return `**By the numbers**
 • ${formatNumber(data.activeMembers)} active members
@@ -150,7 +158,10 @@ function buildReviewMetrics(data) {
 • ${formatNumber(data.raffleTickets)} raffle tickets
 
 **Most active members**
-${memberLines}`;
+${memberLines}
+
+**Top trivia winner${triviaNames.length > 1 ? 's' : ''}**
+${triviaLine}`;
 }
 
 function refreshReviewMetrics(content, data) {
