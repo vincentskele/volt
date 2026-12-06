@@ -1182,6 +1182,8 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
            r.name,
            r.prize,
            r.cost,
+           r.cost_item_id AS costItemId,
+           payment.name AS costItemName,
            r.quantity AS capacity,
            r.winners,
            r.end_time AS endTime,
@@ -1195,6 +1197,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
              rtp.bonus_10_given + (2 * rtp.bonus_25_given) + (3 * rtp.bonus_50_given)
            ), 0) AS bonusTickets
          FROM raffles r
+         LEFT JOIN items payment ON payment.itemID = r.cost_item_id
          LEFT JOIN raffle_ticket_purchases rtp ON rtp.raffle_id = r.id
          LEFT JOIN analytics_events completion
            ON completion.unique_key = 'raffle-completed:' || r.id
@@ -1235,11 +1238,13 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
         const capacity = Number(snapshot.capacity ?? row.capacity);
         const bonusTickets = Number(snapshot.bonusTickets ?? row.bonusTickets);
         const ticketCost = Number(snapshot.ticketCost ?? row.cost);
+        const ticketCostItemName = snapshot.ticketCostItemName ?? row.costItemName ?? null;
         return {
           id: Number(row.id),
           name: snapshot.raffleName ?? row.name,
           prize: snapshot.prize ?? row.prize,
           ticketCost,
+          ticketCostItemName,
           capacity,
           endTime: Number(snapshot.endTime ?? row.endTime),
           completedAt: row.completedAt == null ? null : Number(row.completedAt) * 1000,
@@ -2017,9 +2022,11 @@ app.get('/api/admin/title-giveaways', authenticateToken, requireAdmin, async (re
 app.get('/api/admin/raffles', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const rows = await dbAll(
-      `SELECT id, name, prize, cost, quantity, winners, end_time
-       FROM raffles
-       ORDER BY id DESC`
+      `SELECT r.id, r.name, r.prize, r.cost, r.cost_item_id,
+              payment.name AS cost_item_name, r.quantity, r.winners, r.end_time
+       FROM raffles r
+       LEFT JOIN items payment ON payment.itemID = r.cost_item_id
+       ORDER BY r.id DESC`
     );
     return res.json(rows || []);
   } catch (err) {
@@ -2029,11 +2036,12 @@ app.get('/api/admin/raffles', authenticateToken, requireAdmin, async (req, res) 
 });
 
 app.post('/api/admin/raffles/create', authenticateToken, requireAdmin, async (req, res) => {
-  const { name, prize, cost, quantity, winners, end_time, channel_id } = req.body || {};
+  const { name, prize, cost, cost_item_name, quantity, winners, end_time, channel_id } = req.body || {};
 
   const finalName = String(name || '').trim();
   const finalPrize = String(prize || '').trim();
   const finalCost = Number(cost) || 1;
+  const finalCostItemName = String(cost_item_name || '').trim();
   const finalQty = Number(quantity) || 1;
   const finalWinners = Number(winners) || 1;
   const finalEnd = Number(end_time) || (Date.now() + 24 * 60 * 60 * 1000);
@@ -2049,8 +2057,20 @@ app.post('/api/admin/raffles/create', authenticateToken, requireAdmin, async (re
   }
 
   try {
-    if (finalCost <= 0 || finalQty <= 0 || finalWinners <= 0 || finalEnd <= Date.now()) {
+    if (!Number.isSafeInteger(finalCost) || !Number.isSafeInteger(finalQty) ||
+        !Number.isSafeInteger(finalWinners) || finalCost <= 0 || finalQty <= 0 ||
+        finalWinners <= 0 || finalEnd <= Date.now()) {
       return res.status(400).json({ message: 'Invalid values. Ensure all inputs are positive.' });
+    }
+
+    const costItem = finalCostItemName
+      ? await getAnyShopItemByName(finalCostItemName)
+      : null;
+    if (finalCostItemName && !costItem) {
+      return res.status(400).json({ message: `Payment item "${finalCostItemName}" does not exist.` });
+    }
+    if (costItem?.name.toLowerCase() === `${finalName} Raffle Ticket`.toLowerCase()) {
+      return res.status(400).json({ message: 'A raffle ticket cannot be priced in itself.' });
     }
 
     const activeRaffles = await getActiveRaffles();
@@ -2066,7 +2086,9 @@ app.post('/api/admin/raffles/create', authenticateToken, requireAdmin, async (re
       }
     }
 
-    const raffleId = await createRaffle(finalChannel, finalName, finalPrize, finalCost, finalQty, finalWinners, finalEnd);
+    const raffleId = await createRaffle(
+      finalChannel, finalName, finalPrize, finalCost, finalQty, finalWinners, finalEnd, costItem?.itemID || null
+    );
     try {
       await waitForClientReady();
       const channel = await client.channels.fetch(finalChannel).catch(() => null);
@@ -2079,7 +2101,7 @@ app.post('/api/admin/raffles/create', authenticateToken, requireAdmin, async (re
           .setTitle(`🎟️ Raffle Started: ${finalName}`)
           .setDescription(
             `Prize: **${finalPrize}**\n` +
-            `Ticket Cost: **${formatCurrency(finalCost)}**\n` +
+            `Ticket Cost: **${costItem ? `${finalCost} × ${costItem.name}` : formatCurrency(finalCost)}**\n` +
             `Total Tickets: **${finalQty}**\n` +
             `🎉 Ends at **${formattedEndDate}**\n` +
             `🏆 Winners: **${finalWinners}**`
@@ -2110,7 +2132,7 @@ app.post('/api/admin/raffles/create', authenticateToken, requireAdmin, async (re
     await logAdminChange(req.user.userId, 'Raffle created', [
       `Name: "${finalName}"`,
       `Prize: "${finalPrize}"`,
-      `Cost: ${finalCost}`,
+      `Cost: ${finalCost}${costItem ? ` × ${costItem.name}` : ' Volts'}`,
       `Quantity: ${finalQty}`,
       `Winners: ${finalWinners}`,
       `End: ${finalEnd}`,
@@ -2142,11 +2164,13 @@ app.get('/api/admin/joblist', authenticateToken, requireAdmin, async (req, res) 
 app.get('/api/admin/shop-items', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const rows = await dbAll(
-      `SELECT itemID, name, description, price, quantity, isAvailable,
-              COALESCE(isHidden, 0) AS isHidden,
-              COALESCE(isRedeemable, 1) AS isRedeemable
-       FROM items
-       ORDER BY name ASC`
+      `SELECT i.itemID, i.name, i.description, i.price, i.price_item_id,
+              payment.name AS price_item_name, i.quantity, i.isAvailable,
+              COALESCE(i.isHidden, 0) AS isHidden,
+              COALESCE(i.isRedeemable, 1) AS isRedeemable
+       FROM items i
+       LEFT JOIN items payment ON payment.itemID = i.price_item_id
+       ORDER BY i.name ASC`
     );
     return res.json(rows || []);
   } catch (err) {
@@ -2235,6 +2259,7 @@ app.post('/api/admin/shop-items/create', authenticateToken, requireAdmin, async 
     const rawName = String(req.body?.name || '').trim();
     const rawDescription = String(req.body?.description || '').trim();
     const price = Number(req.body?.price);
+    const priceItemName = String(req.body?.priceItemName || '').trim();
     const quantity = Number.isFinite(Number(req.body?.quantity)) ? Number(req.body?.quantity) : 1;
     const isHidden = req.body?.isHidden ? 1 : 0;
     const isRedeemable = req.body?.isRedeemable === false || req.body?.isRedeemable === 0 ? 0 : 1;
@@ -2243,19 +2268,29 @@ app.post('/api/admin/shop-items/create', authenticateToken, requireAdmin, async 
       ? 0
       : (requestedAvailability === false || requestedAvailability === 0 ? 0 : 1);
 
-    if (!rawName || !rawDescription || !Number.isFinite(price) || price <= 0 || quantity < 0) {
+    if (!rawName || !rawDescription || !Number.isSafeInteger(price) || price <= 0 || !Number.isSafeInteger(quantity) || quantity < 0) {
       return res.status(400).json({ message: 'Invalid item data.' });
     }
 
+    const priceItem = priceItemName
+      ? await dbGet(`SELECT itemID, name FROM items WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))`, [priceItemName])
+      : null;
+    if (priceItemName && !priceItem) {
+      return res.status(400).json({ message: `Payment item "${priceItemName}" does not exist.` });
+    }
+    if (priceItem && priceItem.name.toLowerCase() === rawName.toLowerCase()) {
+      return res.status(400).json({ message: 'An item cannot be priced in itself.' });
+    }
+
     await dbRun(
-      `INSERT INTO items (name, description, price, quantity, isAvailable, isHidden, isRedeemable)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [rawName, rawDescription, price, quantity, isAvailable, isHidden, isRedeemable]
+      `INSERT INTO items (name, description, price, price_item_id, quantity, isAvailable, isHidden, isRedeemable)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [rawName, rawDescription, price, priceItem?.itemID || null, quantity, isAvailable, isHidden, isRedeemable]
     );
 
     await logAdminChange(req.user.userId, 'Shop item created', [
       `Name: "${rawName}"`,
-      `Price: ${price}`,
+      `Price: ${price}${priceItem ? ` × ${priceItem.name}` : ' Volts'}`,
       `Quantity: ${quantity}`,
       `Available: ${isAvailable ? 'Yes' : 'No'}`,
       `Hidden: ${isHidden ? 'Yes' : 'No'}`,
@@ -2287,6 +2322,8 @@ app.post('/api/admin/shop-items/:id/update', authenticateToken, requireAdmin, as
     const rawName = String(req.body?.name || '').trim();
     const rawDescription = String(req.body?.description || '').trim();
     const price = Number(req.body?.price);
+    const hasPriceItemUpdate = Object.prototype.hasOwnProperty.call(req.body || {}, 'priceItemName');
+    const priceItemName = String(req.body?.priceItemName || '').trim();
     const quantity = Number.isFinite(Number(req.body?.quantity)) ? Number(req.body?.quantity) : existing.quantity;
     const isHidden = req.body?.isHidden ? 1 : 0;
     const isRedeemable = req.body?.isRedeemable === false || req.body?.isRedeemable === 0 ? 0 : 1;
@@ -2295,21 +2332,35 @@ app.post('/api/admin/shop-items/:id/update', authenticateToken, requireAdmin, as
       ? 0
       : (requestedAvailability === false || requestedAvailability === 0 ? 0 : 1);
 
-    if (!rawName || !rawDescription || !Number.isFinite(price) || price <= 0 || quantity < 0) {
+    if (!rawName || !rawDescription || !Number.isSafeInteger(price) || price <= 0 || !Number.isSafeInteger(quantity) || quantity < 0) {
       return res.status(400).json({ message: 'Invalid item data.' });
     }
 
+    const priceItem = priceItemName
+      ? await dbGet(`SELECT itemID, name FROM items WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))`, [priceItemName])
+      : null;
+    if (hasPriceItemUpdate && priceItemName && !priceItem) {
+      return res.status(400).json({ message: `Payment item "${priceItemName}" does not exist.` });
+    }
+    if (priceItem?.itemID === itemId) {
+      return res.status(400).json({ message: 'An item cannot be priced in itself.' });
+    }
+    const finalPriceItemId = hasPriceItemUpdate ? (priceItem?.itemID || null) : (existing.price_item_id || null);
+
     await dbRun(
       `UPDATE items
-       SET name = ?, description = ?, price = ?, quantity = ?, isAvailable = ?, isHidden = ?, isRedeemable = ?
+       SET name = ?, description = ?, price = ?, price_item_id = ?, quantity = ?, isAvailable = ?, isHidden = ?, isRedeemable = ?
        WHERE itemID = ?`,
-      [rawName, rawDescription, price, quantity, isAvailable, isHidden, isRedeemable, itemId]
+      [rawName, rawDescription, price, finalPriceItemId, quantity, isAvailable, isHidden, isRedeemable, itemId]
     );
 
     const changes = [];
     if (existing.name !== rawName) changes.push(`Name: "${existing.name}" -> "${rawName}"`);
     if (existing.description !== rawDescription) changes.push('Description updated');
     if (Number(existing.price) !== price) changes.push(`Price: ${existing.price} -> ${price}`);
+    if ((existing.price_item_id || null) !== finalPriceItemId) {
+      changes.push(`Payment: ${existing.price_item_id ? 'item' : 'Volts'} -> ${priceItem?.name || 'Volts'}`);
+    }
     if (Number(existing.quantity) !== quantity) changes.push(`Quantity: ${existing.quantity} -> ${quantity}`);
     if (Number(existing.isAvailable) !== isAvailable) changes.push(`Available: ${existing.isAvailable ? 'Yes' : 'No'} -> ${isAvailable ? 'Yes' : 'No'}`);
     if (Number(existing.isHidden || 0) !== isHidden) changes.push(`Hidden: ${existing.isHidden ? 'Yes' : 'No'} -> ${isHidden ? 'Yes' : 'No'}`);
@@ -2337,6 +2388,15 @@ app.post('/api/admin/shop-items/:id/delete', authenticateToken, requireAdmin, as
     const existing = await dbGet(`SELECT name FROM items WHERE itemID = ?`, [itemId]);
     if (!existing) {
       return res.status(404).json({ message: 'Item not found.' });
+    }
+
+    const priceReference = await dbGet(
+      `SELECT (SELECT COUNT(*) FROM items WHERE price_item_id = ?) +
+              (SELECT COUNT(*) FROM raffles WHERE cost_item_id = ?) AS count`,
+      [itemId, itemId]
+    );
+    if (Number(priceReference?.count) > 0) {
+      return res.status(409).json({ message: 'This item is used as a price and cannot be deleted.' });
     }
 
     await dbRun('BEGIN TRANSACTION');
@@ -2995,7 +3055,7 @@ app.post('/api/admin/title-giveaways/create', authenticateToken, requireAdmin, a
  */
 app.post('/api/admin/raffles/:id/update', authenticateToken, requireAdmin, async (req, res) => {
   const { id } = req.params;
-  const { name, prize, cost, quantity, winners, end_time } = req.body || {};
+  const { name, prize, cost, cost_item_name, quantity, winners, end_time } = req.body || {};
   try {
     const existing = await dbGet(`SELECT * FROM raffles WHERE id = ?`, [id]);
     if (!existing) return res.status(404).json({ message: 'Raffle not found.' });
@@ -3003,6 +3063,28 @@ app.post('/api/admin/raffles/:id/update', authenticateToken, requireAdmin, async
     const updates = [];
     const params = [];
     const changes = [];
+    const hasCostItemUpdate = Object.prototype.hasOwnProperty.call(req.body || {}, 'cost_item_name');
+    const finalCostItemName = String(cost_item_name || '').trim();
+    const costItem = finalCostItemName
+      ? await getAnyShopItemByName(finalCostItemName)
+      : null;
+    if (hasCostItemUpdate && finalCostItemName && !costItem) {
+      return res.status(400).json({ message: `Payment item "${finalCostItemName}" does not exist.` });
+    }
+    const finalCostItemId = hasCostItemUpdate ? (costItem?.itemID || null) : (existing.cost_item_id || null);
+
+    if (cost !== undefined && (!Number.isSafeInteger(Number(cost)) || Number(cost) <= 0)) {
+      return res.status(400).json({ message: 'Cost must be a positive whole number.' });
+    }
+    if (quantity !== undefined && (!Number.isSafeInteger(Number(quantity)) || Number(quantity) <= 0)) {
+      return res.status(400).json({ message: 'Quantity must be a positive whole number.' });
+    }
+    if (winners !== undefined && (!Number.isSafeInteger(Number(winners)) || Number(winners) <= 0)) {
+      return res.status(400).json({ message: 'Winners must be a positive whole number.' });
+    }
+    if (end_time !== undefined && (!Number.isFinite(Number(end_time)) || Number(end_time) <= Date.now())) {
+      return res.status(400).json({ message: 'End time must be in the future.' });
+    }
 
     if (name !== undefined && name !== existing.name) {
       updates.push('name = ?'); params.push(name);
@@ -3015,6 +3097,10 @@ app.post('/api/admin/raffles/:id/update', authenticateToken, requireAdmin, async
     if (cost !== undefined && Number(cost) !== existing.cost) {
       updates.push('cost = ?'); params.push(Number(cost));
       changes.push(`Cost: ${existing.cost} -> ${Number(cost)}`);
+    }
+    if (hasCostItemUpdate && finalCostItemId !== (existing.cost_item_id || null)) {
+      updates.push('cost_item_id = ?'); params.push(finalCostItemId);
+      changes.push(`Payment item changed to ${costItem?.name || 'Volts'}`);
     }
     if (quantity !== undefined && Number(quantity) !== existing.quantity) {
       updates.push('quantity = ?'); params.push(Number(quantity));
@@ -3032,6 +3118,15 @@ app.post('/api/admin/raffles/:id/update', authenticateToken, requireAdmin, async
     if (!updates.length) return res.json({ message: 'No changes.' });
     params.push(id);
     await dbRun(`UPDATE raffles SET ${updates.join(', ')} WHERE id = ?`, params);
+
+    const finalRaffleName = name !== undefined ? String(name).trim() : existing.name;
+    const finalTicketName = `${finalRaffleName} Raffle Ticket`;
+    await dbRun(
+      `UPDATE items
+       SET name = ?, price = ?, price_item_id = ?
+       WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))`,
+      [finalTicketName, cost === undefined ? existing.cost : Number(cost), finalCostItemId, `${existing.name} Raffle Ticket`]
+    );
 
     await logAdminChange(req.user.userId, `Raffle #${id} updated`, changes);
     return res.json({ message: 'Raffle updated.' });
@@ -3157,11 +3252,13 @@ app.post('/api/admin/joblist/:id/delete', authenticateToken, requireAdmin, async
  */
 app.get('/api/shop', (req, res) => {
   db.all(
-    `SELECT itemID AS id, name, price, description, quantity 
-     FROM items
-     WHERE isAvailable = 1
-       AND quantity > 0
-       AND COALESCE(isHidden, 0) = 0`,
+    `SELECT i.itemID AS id, i.name, i.price, i.price_item_id,
+            payment.name AS price_item_name, i.description, i.quantity
+     FROM items i
+     LEFT JOIN items payment ON payment.itemID = i.price_item_id
+     WHERE i.isAvailable = 1
+       AND i.quantity > 0
+       AND COALESCE(i.isHidden, 0) = 0`,
     [],
     (err, rows) => {
       if (err) {
@@ -4355,102 +4452,42 @@ app.post('/api/buy', authenticateToken, async (req, res) => {
   }
 
   try {
-    db.get(
-      `SELECT * FROM items
-       WHERE name = ? AND isAvailable = 1 AND COALESCE(isHidden, 0) = 0`,
-      [itemName],
-      (err, item) => {
-      if (err) {
-        console.error('Error fetching shop item:', err);
-        return res.status(500).json({ error: 'Database error. Please try again later.' });
-      }
-      if (!item) {
-        return res.status(404).json({ error: 'Item not found or unavailable.' });
-      }
-      if (item.quantity < qty) {
-        return res.status(400).json({ error: `⚠️ Not enough stock. Only ${item.quantity} available.` });
-      }
+    const purchase = await dbHelpers.purchaseShopItem(userId, itemName, qty);
+    const { item, totalCost, paymentType, paymentItemName } = purchase;
+    const paymentLabel = paymentType === 'item'
+      ? `${totalCost} × ${paymentItemName}`
+      : `⚡${totalCost}`;
 
-      const totalCost = item.price * qty;
-      if (!Number.isSafeInteger(totalCost) || totalCost < 0) {
-        return res.status(400).json({ error: 'Invalid purchase total.' });
-      }
+    console.log(`✅ User ${userId} bought ${qty} x "${item.name}"`);
+    void dbHelpers.trackAnalyticsEvent({
+      eventType: 'spent', userId, amount: paymentType === 'volts' ? totalCost : 0,
+      quantity: qty, source: 'shop_purchase', itemName: item.name,
+      metadata: {
+        itemId: item.itemID,
+        channel: 'web',
+        paymentType,
+        paymentItemId: item.price_item_id || null,
+        paymentItemName,
+        paymentAmount: totalCost,
+      },
+    });
 
-      db.get(`SELECT wallet FROM economy WHERE userID = ?`, [userId], (err, user) => {
-        if (err) {
-          console.error('Error fetching user balance:', err);
-          return res.status(500).json({ error: 'Database error. Please try again later.' });
-        }
-        if (!user || user.wallet < totalCost) {
-          return res.status(400).json({ error: `⚠️ You don't have enough funds. Total cost: ⚡${totalCost}` });
-        }
+    let bonusInfo = null;
+    try {
+      bonusInfo = await dbHelpers.applyRafflePurchaseBonus(userId, item.name, qty);
+    } catch (bonusErr) {
+      console.error('❌ Failed to apply raffle purchase bonus:', bonusErr);
+    }
 
-        db.serialize(() => {
-          db.run('BEGIN TRANSACTION');
-
-          db.run(`UPDATE economy SET wallet = wallet - ? WHERE userID = ?`, [totalCost, userId], (err) => {
-            if (err) {
-              db.run('ROLLBACK');
-              console.error('Error deducting balance:', err);
-              return res.status(500).json({ error: 'Failed to process payment.' });
-            }
-
-            db.run(`UPDATE items SET quantity = quantity - ? WHERE name = ?`, [qty, itemName], (err) => {
-              if (err) {
-                db.run('ROLLBACK');
-                console.error('Error updating item quantity:', err);
-                return res.status(500).json({ error: 'Failed to update shop stock.' });
-              }
-
-              db.run(
-                `INSERT INTO inventory (userID, itemID, quantity) 
-                 VALUES (?, ?, ?) 
-                 ON CONFLICT(userID, itemID) DO UPDATE SET quantity = quantity + ?`,
-                [userId, item.itemID, qty, qty],
-                (err) => {
-                  if (err) {
-                    db.run('ROLLBACK');
-                    console.error('Error adding item to inventory:', err);
-                    return res.status(500).json({ error: 'Failed to add item to inventory.' });
-                  }
-
-                  db.run('COMMIT', async (commitErr) => {
-                    if (commitErr) {
-                      console.error('Error committing purchase transaction:', commitErr);
-                      return res.status(500).json({ error: 'Failed to finalize purchase.' });
-                    }
-
-                    console.log(`✅ User ${userId} bought ${qty} x "${item.name}"`);
-
-                    void dbHelpers.trackAnalyticsEvent({
-                      eventType: 'spent', userId, amount: totalCost,
-                      quantity: qty, source: 'shop_purchase', itemName: item.name,
-                      metadata: { itemId: item.itemID, channel: 'web' },
-                    });
-
-                    let bonusInfo = null;
-                    try {
-                      bonusInfo = await dbHelpers.applyRafflePurchaseBonus(userId, item.name, qty);
-                    } catch (bonusErr) {
-                      console.error('❌ Failed to apply raffle purchase bonus:', bonusErr);
-                    }
-
-                    return res.json({
-                      message: `✅ You bought ${qty} x "${item.name}" for ⚡${totalCost}.`,
-                      bonusTickets: bonusInfo?.bonusTickets || 0,
-                      bonusMilestones: bonusInfo?.milestones || [],
-                    });
-                  });
-                }
-              );
-            });
-          });
-        });
-      });
+    return res.json({
+      message: `✅ You bought ${qty} x "${item.name}" for ${paymentLabel}.`,
+      bonusTickets: bonusInfo?.bonusTickets || 0,
+      bonusMilestones: bonusInfo?.milestones || [],
     });
   } catch (error) {
     console.error('❌ Error in /api/buy route:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    const expected = ['INVALID_QUANTITY', 'ITEM_UNAVAILABLE', 'INSUFFICIENT_STOCK', 'INSUFFICIENT_PAYMENT', 'INVALID_PRICE'];
+    res.status(expected.includes(error?.code) ? 400 : 500).json({ error: error?.message || 'Internal server error' });
   }
 });
 

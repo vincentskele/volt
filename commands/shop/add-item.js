@@ -34,7 +34,21 @@ module.exports = {
     .addBooleanOption(option =>
       option.setName('redeemable')
         .setDescription('Whether the item can be redeemed from inventory (default: true)')
-        .setRequired(false)),
+        .setRequired(false))
+    .addStringOption(option =>
+      option.setName('price-item')
+        .setDescription('Optional inventory item used instead of Volts')
+        .setRequired(false)
+        .setAutocomplete(true)),
+
+  async autocomplete(interaction) {
+    const focusedValue = interaction.options.getFocused().toLowerCase();
+    const items = await db.getAllShopItems();
+    await interaction.respond(items
+      .filter((item) => item.name.toLowerCase().includes(focusedValue))
+      .slice(0, 25)
+      .map((item) => ({ name: item.name, value: item.name })));
+  },
 
   async execute(interaction) {
     if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) {
@@ -48,6 +62,7 @@ module.exports = {
     const hidden = interaction.options.getBoolean('hidden') ?? false;
     const availableOption = interaction.options.getBoolean('available');
     const redeemable = interaction.options.getBoolean('redeemable');
+    const priceItemName = interaction.options.getString('price-item')?.trim() || '';
     const isAvailable = hidden ? false : (availableOption ?? true);
 
     if (!price || price <= 0 || !name || !description) {
@@ -55,6 +70,13 @@ module.exports = {
     }
 
     try {
+      const priceItem = priceItemName ? await db.getAnyShopItemByName(priceItemName) : null;
+      if (priceItemName && !priceItem) {
+        return interaction.reply({ content: `🚫 Payment item "${priceItemName}" does not exist.`, ephemeral: true });
+      }
+      if (priceItem?.name.toLowerCase() === name.trim().toLowerCase()) {
+        return interaction.reply({ content: '🚫 An item cannot be priced in itself.', ephemeral: true });
+      }
       await db.addShopItem(
         price,
         name.trim(),
@@ -62,13 +84,14 @@ module.exports = {
         quantity,
         hidden,
         redeemable ?? true,
-        isAvailable
+        isAvailable,
+        priceItem?.itemID || null
       );
 
       const embed = new EmbedBuilder()
         .setTitle(`✅ Added ${name.trim()} to the Shop`)
         .addFields(
-          { name: 'Price', value: `${formatCurrency(price)}` },
+          { name: 'Price', value: priceItem ? `${price} × ${priceItem.name}` : `${formatCurrency(price)}` },
           { name: 'Quantity', value: `${quantity}` },
           { name: 'Description', value: `${description.trim()}` },
           { name: 'Hidden', value: `${hidden ? 'Yes' : 'No'}` },

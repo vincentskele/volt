@@ -25,8 +25,11 @@ module.exports = {
         .setTimestamp();
 
       items.forEach(item => {
+        const priceLabel = item.price_item_name
+          ? `${item.price} × ${item.price_item_name}`
+          : formatCurrency(item.price);
         embed.addFields({
-          name: `• ${item.name} — ${formatCurrency(item.price)}`,
+          name: `• ${item.name} — ${priceLabel}`,
           value: `*${item.description}*\n**Quantity Available:** ${item.quantity}`,
           inline: false,
         });

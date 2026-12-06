@@ -49,7 +49,12 @@ module.exports = {
           { name: 'Minutes', value: 'minutes' },
           { name: 'Hours', value: 'hours' },
           { name: 'Days', value: 'days' }
-        )),
+        ))
+    .addStringOption(option =>
+      option.setName('cost-item')
+        .setDescription('Optional inventory item used instead of Volts')
+        .setRequired(false)
+        .setAutocomplete(true)),
   
   async execute(interaction) {
     if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) {
@@ -59,6 +64,7 @@ module.exports = {
     const raffleName = interaction.options.getString('name').trim();
     const prizeInput = interaction.options.getString('prize').trim();
     const ticketCost = interaction.options.getInteger('cost');
+    const costItemName = interaction.options.getString('cost-item')?.trim() || '';
     const ticketQuantity = interaction.options.getInteger('quantity');
     const winnersCount = interaction.options.getInteger('winners');
     const durationValue = interaction.options.getInteger('duration');
@@ -97,6 +103,14 @@ module.exports = {
         }
       }
 
+      const costItem = costItemName ? await db.getAnyShopItemByName(costItemName) : null;
+      if (costItemName && !costItem) {
+        return interaction.reply({
+          content: `🚫 Invalid payment item. "${costItemName}" is not a shop item.`,
+          ephemeral: true,
+        });
+      }
+
       const raffleId = await db.createRaffle(
         interaction.channelId, 
         raffleName, 
@@ -104,7 +118,8 @@ module.exports = {
         ticketCost, 
         ticketQuantity, 
         winnersCount, 
-        endTime
+        endTime,
+        costItem?.itemID || null
       );
 
       const endDate = new Date(endTime);
@@ -116,7 +131,7 @@ module.exports = {
         .setTitle(`🎟️ Raffle Started: ${raffleName}`)
         .setDescription(
           `Prize: **${prizeInput}**\n` +
-          `Ticket Cost: **${formatCurrency(ticketCost)}**\n` +
+          `Ticket Cost: **${costItem ? `${ticketCost} × ${costItem.name}` : formatCurrency(ticketCost)}**\n` +
           `Total Tickets: **${ticketQuantity}**\n` +
           `🎉 Ends at **${formattedEndDate}**\n` +
           `🏆 Winners: **${winnersCount}**`

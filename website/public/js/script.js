@@ -535,6 +535,11 @@ async function fetchUserInventoryByTwitter(twitterHandle) {
 
 // ==================
   // SHOP SECTION - BUY ITEMS (With Modal)
+function formatShopPrice(item, quantity = 1) {
+  const total = Number(item?.price || 0) * quantity;
+  return item?.price_item_name ? `${total} × ${item.price_item_name}` : `⚡${total}`;
+}
+
 const showShopButton = document.getElementById('showShopButton');
 if (showShopButton) {
   showShopButton.addEventListener('click', async () => {
@@ -556,7 +561,7 @@ if (showShopButton) {
         itemContainer.style.cursor = 'pointer';
 
         const detailsSpan = document.createElement('span');
-        detailsSpan.innerHTML = `<strong>${item.name}</strong> - ⚡${item.price} | Qty: ${item.quantity}`;
+        detailsSpan.innerHTML = `<strong>${item.name}</strong> - ${formatShopPrice(item)} | Qty: ${item.quantity}`;
         itemContainer.appendChild(detailsSpan);
 
         const descriptionSpan = document.createElement('p');
@@ -602,7 +607,7 @@ function showPurchaseModal(item) {
   modalBox.innerHTML = `
     <h3>Confirm Purchase</h3>
     <p>How many <strong>${item.name}</strong> would you like to buy?</p>
-    <p>Price per item: <strong>⚡${item.price}</strong></p>
+    <p>Price per item: <strong>${formatShopPrice(item)}</strong></p>
     <label for="shopPurchaseQuantity">Quantity</label>
     <input
       type="number"
@@ -613,7 +618,7 @@ function showPurchaseModal(item) {
       value="1"
       style="margin: 10px 0; width: 100%; padding: 6px;"
     />
-    <p id="shopPurchaseTotal">Total: <strong>⚡${item.price}</strong></p>
+    <p id="shopPurchaseTotal">Total: <strong>${formatShopPrice(item)}</strong></p>
     <div class="modal-buttons">
       <button class="confirm-button" id="confirmPurchase">Confirm</button>
       <button class="cancel-button" id="cancelPurchase">Cancel</button>
@@ -632,7 +637,7 @@ function showPurchaseModal(item) {
     const quantity = Number(quantityInput.value);
     const isValid = Number.isInteger(quantity) && quantity >= 1 && quantity <= item.quantity;
     totalDisplay.innerHTML = isValid
-      ? `Total: <strong>⚡${item.price * quantity}</strong>`
+      ? `Total: <strong>${formatShopPrice(item, quantity)}</strong>`
       : `Enter a whole number from 1 to ${item.quantity}.`;
     confirmButton.disabled = !isValid;
   };
@@ -2343,6 +2348,10 @@ async function loadAdminAnalytics() {
     const renderRaffle = (raffle) => {
       const status = raffle.status === 'live' ? 'Live' : raffle.status === 'ending' ? 'Ending' : 'Completed';
       const sellThrough = `${Number(raffle.sellThrough || 0).toFixed(1)}%`;
+      const revenueLabel = raffle.ticketCostItemName ? 'Items collected' : 'Estimated Volt revenue';
+      const revenueValue = raffle.ticketCostItemName
+        ? `${formatAnalyticsNumber(raffle.revenue)} × ${escapeHtml(raffle.ticketCostItemName)}`
+        : `⚡${formatAnalyticsNumber(raffle.revenue)}`;
       const date = new Date(raffle.completedAt ?? raffle.endTime).toLocaleDateString();
       const dateLabel = raffle.completedAt != null ? 'Completed' : 'Scheduled end';
       return `<article class="analytics-raffle">
@@ -2354,7 +2363,7 @@ async function loadAdminAnalytics() {
         <div class="analytics-raffle-grid">
           <div><span>Tickets sold</span><strong>${formatAnalyticsNumber(raffle.ticketsSold)}</strong></div>
           <div><span>Unique buyers</span><strong>${formatAnalyticsNumber(raffle.uniqueBuyers)}</strong></div>
-          <div><span>Estimated Volt revenue</span><strong>⚡${formatAnalyticsNumber(raffle.revenue)}</strong></div>
+          <div><span>${revenueLabel}</span><strong>${revenueValue}</strong></div>
           <div><span>Sell-through</span><strong>${escapeHtml(sellThrough)}</strong></div>
           <div><span>Milestone bonus tickets</span><strong>${formatAnalyticsNumber(raffle.bonusTickets)}</strong></div>
           ${raffle.drawEntries == null ? '' : `
@@ -3518,7 +3527,8 @@ async function loadAdminRaffles() {
       fields: [
         { key: 'name', label: 'Name', value: '' },
         { key: 'prize', label: 'Prize (shop item or Volts)', value: '', type: 'prize', placeholder: 'Item name or Volt amount' },
-        { key: 'cost', label: 'Cost', value: 1 },
+        { key: 'cost', label: 'Cost amount', value: 1 },
+        { key: 'cost_item_name', label: 'Payment item (leave blank for Volts)', value: '', type: 'prize', placeholder: 'Item name' },
         { key: 'quantity', label: 'Quantity', value: 1 },
         { key: 'winners', label: 'Winners', value: 1 },
       ],
@@ -3559,7 +3569,8 @@ async function loadAdminRaffles() {
       item.className = 'admin-item';
       const normalizedEnd = normalizeEndTime(r.end_time);
       const end = normalizedEnd ? new Date(normalizedEnd).toLocaleString() : 'N/A';
-      item.innerHTML = `<p><strong>${r.name}</strong></p><p>Prize: ${r.prize} | Winners: ${r.winners}</p><p>Ends: ${end}</p>`;
+      const raffleCost = r.cost_item_name ? `${r.cost} × ${r.cost_item_name}` : `⚡${r.cost}`;
+      item.innerHTML = `<p><strong>${r.name}</strong></p><p>Prize: ${r.prize} | Cost: ${raffleCost} | Winners: ${r.winners}</p><p>Ends: ${end}</p>`;
       const actions = document.createElement('div');
       actions.className = 'modal-buttons';
       const editBtn = document.createElement('button');
@@ -3583,7 +3594,8 @@ async function loadAdminRaffles() {
           fields: [
             { key: 'name', label: 'Name', value: r.name },
             { key: 'prize', label: 'Prize (shop item or Volts)', value: r.prize, type: 'prize', placeholder: 'Item name or Volt amount' },
-            { key: 'cost', label: 'Cost', value: r.cost },
+            { key: 'cost', label: 'Cost amount', value: r.cost },
+            { key: 'cost_item_name', label: 'Payment item (leave blank for Volts)', value: r.cost_item_name || '', type: 'prize', placeholder: 'Item name' },
             { key: 'quantity', label: 'Quantity', value: r.quantity },
             { key: 'winners', label: 'Winners', value: r.winners },
           ],
@@ -3945,7 +3957,7 @@ async function loadAdminCallAttendance() {
   }
 }
 
-function buildShopItemModal({ title, item, confirmMessage, requireDoubleConfirm, onSubmit }) {
+function buildShopItemModal({ title, item, paymentItems = [], confirmMessage, requireDoubleConfirm, onSubmit }) {
   const existing = document.getElementById('adminEditModal');
   if (existing) existing.remove();
 
@@ -3960,7 +3972,8 @@ function buildShopItemModal({ title, item, confirmMessage, requireDoubleConfirm,
   const fields = [
     { key: 'name', label: 'Name', value: item?.name || '' },
     { key: 'description', label: 'Description', value: item?.description || '' },
-    { key: 'price', label: 'Price', value: item?.price ?? '' },
+    { key: 'price', label: 'Price amount', value: item?.price ?? '' },
+    { key: 'priceItemName', label: 'Payment item (leave blank for Volts)', value: item?.price_item_name ?? '', type: 'paymentItem' },
     { key: 'quantity', label: 'Quantity', value: item?.quantity ?? 1 },
   ];
 
@@ -3979,6 +3992,20 @@ function buildShopItemModal({ title, item, confirmMessage, requireDoubleConfirm,
     input.style.margin = '6px 0';
     input.style.width = '100%';
     input.style.padding = '6px';
+    if (field.type === 'paymentItem') {
+      const listId = `shopPaymentItems-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      input.setAttribute('list', listId);
+      const datalist = document.createElement('datalist');
+      datalist.id = listId;
+      paymentItems.filter((name) => name !== item?.name).forEach((name) => {
+        const option = document.createElement('option');
+        option.value = name;
+        datalist.appendChild(option);
+      });
+      modalBox.appendChild(input);
+      modalBox.appendChild(datalist);
+      return;
+    }
     modalBox.appendChild(input);
   });
 
@@ -4063,17 +4090,22 @@ function buildShopItemModal({ title, item, confirmMessage, requireDoubleConfirm,
     const name = String(data.name || '').trim();
     const description = String(data.description || '').trim();
     const price = Number(data.price);
+    const priceItemName = String(data.priceItemName || '').trim();
     const quantity = Number(data.quantity);
     if (!name || !description) {
       showConfirmationPopup('❌ Name and description are required.');
       return;
     }
-    if (!Number.isFinite(price) || price <= 0) {
-      showConfirmationPopup('❌ Price must be a positive number.');
+    if (!Number.isSafeInteger(price) || price <= 0) {
+      showConfirmationPopup('❌ Price must be a positive whole number.');
       return;
     }
-    if (!Number.isFinite(quantity) || quantity < 0) {
-      showConfirmationPopup('❌ Quantity must be 0 or more.');
+    if (priceItemName && priceItemName.toLowerCase() === name.toLowerCase()) {
+      showConfirmationPopup('❌ An item cannot be priced in itself.');
+      return;
+    }
+    if (!Number.isSafeInteger(quantity) || quantity < 0) {
+      showConfirmationPopup('❌ Quantity must be a whole number of 0 or more.');
       return;
     }
 
@@ -4081,6 +4113,7 @@ function buildShopItemModal({ title, item, confirmMessage, requireDoubleConfirm,
       name,
       description,
       price,
+      priceItemName,
       quantity,
       isAvailable: !isHidden,
       isHidden,
@@ -4114,10 +4147,12 @@ async function loadAdminShopItems() {
   createRow.appendChild(createBtn);
   list.appendChild(createRow);
 
-  createBtn.addEventListener('click', () => {
+  createBtn.addEventListener('click', async () => {
+    const paymentItems = await getAdminShopItems(token);
     buildShopItemModal({
       title: 'Create Shop Item',
       item: { name: '', description: '', price: '', quantity: 1, isAvailable: 1, isHidden: 0, isRedeemable: 1 },
+      paymentItems,
       confirmMessage: 'Create this shop item?',
       requireDoubleConfirm: false,
       onSubmit: async (data) => {
@@ -4158,7 +4193,7 @@ async function loadAdminShopItems() {
         statusFlags.push('Unavailable');
       }
       const statusText = statusFlags.length ? ` (${statusFlags.join(', ')})` : '';
-      title.innerHTML = `<strong>${item.name}</strong> — ⚡${item.price} | Qty: ${item.quantity}${statusText}`;
+      title.innerHTML = `<strong>${item.name}</strong> — ${formatShopPrice(item)} | Qty: ${item.quantity}${statusText}`;
       row.appendChild(title);
 
       const desc = document.createElement('p');
@@ -4179,6 +4214,7 @@ async function loadAdminShopItems() {
         buildShopItemModal({
           title: `Edit ${item.name}`,
           item,
+          paymentItems: items.map((candidate) => candidate.name),
           confirmMessage: 'Are you sure you want to edit this item?',
           requireDoubleConfirm: true,
           onSubmit: async (data) => {
@@ -8430,7 +8466,7 @@ if (editUserProfileButton) {
         itemContainer.style.cursor = "pointer";
 
         const detailsSpan = document.createElement("span");
-        detailsSpan.innerHTML = `<strong>${item.originalName}</strong> - ⚡${item.price} | QTY: ${item.quantity}`;
+        detailsSpan.innerHTML = `<strong>${item.originalName}</strong> - ${formatShopPrice(item)} | QTY: ${item.quantity}`;
         itemContainer.appendChild(detailsSpan);
 
         const descriptionSpan = document.createElement("span");
@@ -8468,9 +8504,9 @@ if (editUserProfileButton) {
     modalBox.innerHTML = `
       <h2>CONFIRM PURCHASE</h2>
       <p>How many <strong>${item.originalName}</strong> would you like to buy?</p>
-      <p>Price per ticket: ⚡${item.price}</p>
+      <p>Price per ticket: ${formatShopPrice(item)}</p>
       <input type="number" id="raffleQuantity" min="1" value="1" style="margin: 10px 0; width: 100%; padding: 6px;" />
-      <p id="totalCost">Total: ⚡${item.price}</p>
+      <p id="totalCost">Total: ${formatShopPrice(item)}</p>
       <div class="modal-buttons">
         <button class="confirm-button" id="confirmRafflePurchase">CONFIRM</button>
         <button class="cancel-button" id="cancelRafflePurchase">CANCEL</button>
@@ -8485,7 +8521,7 @@ if (editUserProfileButton) {
   
     quantityInput.addEventListener("input", () => {
       const quantity = parseInt(quantityInput.value, 10) || 1;
-      totalCostDisplay.textContent = `Total: ⚡${item.price * quantity}`;
+      totalCostDisplay.textContent = `Total: ${formatShopPrice(item, quantity)}`;
     });
   
     document.getElementById("confirmRafflePurchase").addEventListener("click", () => {
@@ -8531,7 +8567,7 @@ if (editUserProfileButton) {
         const bonusTickets = Number(result?.bonusTickets || 0);
         const bonusMilestones = Array.isArray(result?.bonusMilestones) ? result.bonusMilestones : [];
 
-        const purchaseMessage = `✅ You bought ${quantity} "${itemName}" ticket(s) for ⚡${price * quantity}.`;
+        const purchaseMessage = result?.message || `✅ You bought ${quantity} "${itemName}" ticket(s).`;
 
         if (bonusTickets > 0 && bonusMilestones.length) {
           const milestoneText = bonusMilestones

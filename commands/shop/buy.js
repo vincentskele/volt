@@ -110,32 +110,30 @@ module.exports = {
         return context.reply(replyPayload);
       }
 
-      const totalCost = shopItem.price * quantity;
-      const { wallet } = await db.getBalances(user.id);
-      if (wallet < totalCost) {
-        const replyPayload = {
-          content: `🚫 You only have ${formatCurrency(wallet)}, but **${shopItem.name} x${quantity}** costs ${formatCurrency(totalCost)}.`,
-          ephemeral: true,
-        };
-        if (messageOrInteraction) return messageOrInteraction.reply(replyPayload);
-        return context.reply(replyPayload);
-      }
-
-      await db.updateWallet(user.id, -totalCost, { enabled: false });
-      await db.addItemToInventory(user.id, shopItem.itemID, quantity);
-      await db.updateShopItemQuantity(shopItem.itemID, shopItem.quantity - quantity);
+      const purchase = await db.purchaseShopItem(user.id, shopItem.name, quantity);
+      const { totalCost, paymentType, paymentItemName } = purchase;
+      const paymentLabel = paymentType === 'item'
+        ? `${totalCost} × ${paymentItemName}`
+        : formatCurrency(totalCost);
 
       void db.trackAnalyticsEvent({
-        eventType: 'spent', userId: user.id, amount: totalCost,
+        eventType: 'spent', userId: user.id, amount: paymentType === 'volts' ? totalCost : 0,
         source: 'shop_purchase', itemName: shopItem.name, quantity,
-        metadata: { itemId: shopItem.itemID, channel: 'discord' },
+        metadata: {
+          itemId: shopItem.itemID,
+          channel: 'discord',
+          paymentType,
+          paymentItemId: shopItem.price_item_id || null,
+          paymentItemName,
+          paymentAmount: totalCost,
+        },
       });
 
       const bonusInfo = await db.applyRafflePurchaseBonus(user.id, shopItem.name, quantity);
 
       const embed = new EmbedBuilder()
         .setTitle(`✅ Purchased ${shopItem.name} x${quantity}`)
-        .setDescription(`You have bought **${shopItem.name} x${quantity}** for ${formatCurrency(totalCost)}.`)
+        .setDescription(`You have bought **${shopItem.name} x${quantity}** for ${paymentLabel}.`)
         .setColor(0x32CD32)
         .setTimestamp();
 

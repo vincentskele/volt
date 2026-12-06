@@ -161,6 +161,7 @@ function initializeDatabase() {
         name TEXT UNIQUE,
         description TEXT,
         price INTEGER,
+        price_item_id INTEGER,
         isAvailable BOOLEAN DEFAULT 1,
         isHidden BOOLEAN DEFAULT 0,
         isRedeemable BOOLEAN DEFAULT 1,
@@ -177,6 +178,13 @@ function initializeDatabase() {
         return;
       }
       const hasIsHidden = columns.some(col => col.name === 'isHidden');
+      const hasPriceItemId = columns.some(col => col.name === 'price_item_id');
+      if (!hasPriceItemId) {
+        db.run('ALTER TABLE items ADD COLUMN price_item_id INTEGER', (alterErr) => {
+          if (alterErr) console.error("❌ Error adding 'price_item_id' to items:", alterErr);
+          else console.log("✅ 'price_item_id' column added to items.");
+        });
+      }
       if (!hasIsHidden) {
         console.log("➕ Adding missing 'isHidden' column to items table...");
         db.run("ALTER TABLE items ADD COLUMN isHidden BOOLEAN DEFAULT 0", (alterErr) => {
@@ -468,6 +476,7 @@ db.run(`
         name TEXT NOT NULL,
         prize TEXT NOT NULL,
         cost INTEGER NOT NULL,
+        cost_item_id INTEGER,
         quantity INTEGER NOT NULL,
         winners INTEGER NOT NULL,
         end_time INTEGER NOT NULL,
@@ -485,6 +494,13 @@ db.run(`
       }
 
       const hasIsCompleted = (columns || []).some(col => col.name === 'is_completed');
+      const hasCostItemId = (columns || []).some(col => col.name === 'cost_item_id');
+      if (!hasCostItemId) {
+        db.run('ALTER TABLE raffles ADD COLUMN cost_item_id INTEGER', (alterErr) => {
+          if (alterErr) console.error("❌ Error adding 'cost_item_id' to raffles:", alterErr);
+          else console.log("✅ 'cost_item_id' column added to raffles.");
+        });
+      }
       if (!hasIsCompleted) {
         console.log("➕ Adding missing 'is_completed' column to raffles...");
         db.run('ALTER TABLE raffles ADD COLUMN is_completed INTEGER DEFAULT 0', (alterErr) => {
@@ -1986,7 +2002,10 @@ function assignCycledJob(userID) {
 function getShopItems() {
   return new Promise((resolve, reject) => {
     db.all(
-      `SELECT * FROM items WHERE isAvailable = 1 AND quantity > 0 AND COALESCE(isHidden, 0) = 0`,
+      `SELECT i.*, payment.name AS price_item_name
+       FROM items i
+       LEFT JOIN items payment ON payment.itemID = i.price_item_id
+       WHERE i.isAvailable = 1 AND i.quantity > 0 AND COALESCE(i.isHidden, 0) = 0`,
       [],
       (err, rows) => {
         if (err) {
@@ -2002,7 +2021,9 @@ function getShopItems() {
 function getAllShopItems() {
   return new Promise((resolve, reject) => {
     db.all(
-      `SELECT * FROM items`,
+      `SELECT i.*, payment.name AS price_item_name
+       FROM items i
+       LEFT JOIN items payment ON payment.itemID = i.price_item_id`,
       [],
       (err, rows) => {
         if (err) {
@@ -2018,7 +2039,10 @@ function getAllShopItems() {
 function getShopItemByName(name) {
   return new Promise((resolve, reject) => {
     db.get(
-      `SELECT * FROM items WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) AND isAvailable = 1`,
+      `SELECT i.*, payment.name AS price_item_name
+       FROM items i
+       LEFT JOIN items payment ON payment.itemID = i.price_item_id
+       WHERE LOWER(TRIM(i.name)) = LOWER(TRIM(?)) AND i.isAvailable = 1`,
       [name],
       (err, row) => {
       if (err) {
@@ -2065,7 +2089,7 @@ function getAnyShopItemByName(name) {
   });
 }
 
-function addShopItem(price, name, description, quantity = 1, isHidden = 0, isRedeemable = 1, isAvailable = null) {
+function addShopItem(price, name, description, quantity = 1, isHidden = 0, isRedeemable = 1, isAvailable = null, priceItemId = null) {
   return new Promise((resolve, reject) => {
     const normalizedHidden = isHidden ? 1 : 0;
     const normalizedAvailable =
@@ -2074,8 +2098,8 @@ function addShopItem(price, name, description, quantity = 1, isHidden = 0, isRed
         : (isAvailable ? 1 : 0);
 
     db.run(
-      `INSERT INTO items (price, name, description, quantity, isAvailable, isHidden, isRedeemable) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [price, name, description, quantity, normalizedAvailable, normalizedHidden, isRedeemable ? 1 : 0],
+      `INSERT INTO items (price, name, description, quantity, isAvailable, isHidden, isRedeemable, price_item_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [price, name, description, quantity, normalizedAvailable, normalizedHidden, isRedeemable ? 1 : 0, priceItemId],
       (err) => {
         if (err) {
           console.error('Error adding new shop item:', err);
@@ -2107,6 +2131,141 @@ async function updateShopItemQuantity(itemID, newQuantity) {
         return reject('🚫 Failed to update item stock.');
       }
       resolve();
+    });
+  });
+}
+
+function purchaseError(message, code = 'PURCHASE_FAILED') {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+/**
+ * Atomically buys a shop item with either Volts or another inventory item.
+ * `price` is the number of payment units required per purchased unit.
+ */
+async function purchaseShopItem(userID, itemName, quantity = 1) {
+  await databaseReady;
+  const qty = Number(quantity);
+  if (!Number.isSafeInteger(qty) || qty < 1) {
+    throw purchaseError('Quantity must be a positive whole number.', 'INVALID_QUANTITY');
+  }
+
+  return new Promise((resolve, reject) => {
+    db.serialize(() => {
+      db.run('BEGIN IMMEDIATE', (beginErr) => {
+        if (beginErr) return reject(beginErr);
+
+        let finished = false;
+        const rollback = (error) => {
+          if (finished) return;
+          finished = true;
+          db.run('ROLLBACK', () => reject(error));
+        };
+
+        db.get(
+          `SELECT i.*, payment.name AS price_item_name
+           FROM items i
+           LEFT JOIN items payment ON payment.itemID = i.price_item_id
+           WHERE LOWER(TRIM(i.name)) = LOWER(TRIM(?))
+             AND i.isAvailable = 1
+             AND COALESCE(i.isHidden, 0) = 0`,
+          [itemName],
+          (itemErr, item) => {
+            if (itemErr) return rollback(itemErr);
+            if (!item) return rollback(purchaseError('Item not found or unavailable.', 'ITEM_UNAVAILABLE'));
+            if (Number(item.quantity) < qty) {
+              return rollback(purchaseError(`Only ${item.quantity} left in stock for "${item.name}".`, 'INSUFFICIENT_STOCK'));
+            }
+
+            const totalCost = Number(item.price) * qty;
+            if (!Number.isSafeInteger(totalCost) || totalCost <= 0) {
+              return rollback(purchaseError('This item has an invalid price.', 'INVALID_PRICE'));
+            }
+            if (item.price_item_id === item.itemID) {
+              return rollback(purchaseError('An item cannot be priced in itself.', 'INVALID_PRICE'));
+            }
+
+            const takePayment = (callback) => {
+              if (!item.price_item_id) {
+                db.run(
+                  `UPDATE economy SET wallet = wallet - ?
+                   WHERE userID = ? AND wallet >= ?`,
+                  [totalCost, userID, totalCost],
+                  function onWalletUpdated(walletErr) {
+                    if (walletErr) return callback(walletErr);
+                    if (this.changes !== 1) {
+                      return callback(purchaseError(`You don't have enough funds. Total cost: ⚡${totalCost}`, 'INSUFFICIENT_PAYMENT'));
+                    }
+                    return callback();
+                  }
+                );
+                return;
+              }
+
+              db.run(
+                `UPDATE inventory SET quantity = quantity - ?
+                 WHERE userID = ? AND itemID = ? AND quantity >= ?`,
+                [totalCost, userID, item.price_item_id, totalCost],
+                function onPaymentItemUpdated(paymentErr) {
+                  if (paymentErr) return callback(paymentErr);
+                  if (this.changes !== 1) {
+                    return callback(purchaseError(
+                      `You need ${totalCost} × ${item.price_item_name || 'payment item'}.`,
+                      'INSUFFICIENT_PAYMENT'
+                    ));
+                  }
+                  db.run(
+                    `DELETE FROM inventory WHERE userID = ? AND itemID = ? AND quantity <= 0`,
+                    [userID, item.price_item_id],
+                    callback
+                  );
+                }
+              );
+            };
+
+            takePayment((paymentErr) => {
+              if (paymentErr) return rollback(paymentErr);
+              db.run(
+                `UPDATE items SET quantity = quantity - ?
+                 WHERE itemID = ? AND quantity >= ?`,
+                [qty, item.itemID, qty],
+                function onStockUpdated(stockErr) {
+                  if (stockErr) return rollback(stockErr);
+                  if (this.changes !== 1) {
+                    return rollback(purchaseError('The item went out of stock.', 'INSUFFICIENT_STOCK'));
+                  }
+
+                  db.run(
+                    `INSERT INTO inventory (userID, itemID, quantity)
+                     VALUES (?, ?, ?)
+                     ON CONFLICT(userID, itemID) DO UPDATE SET quantity = inventory.quantity + excluded.quantity`,
+                    [userID, item.itemID, qty],
+                    (inventoryErr) => {
+                      if (inventoryErr) return rollback(inventoryErr);
+                      db.run('COMMIT', (commitErr) => {
+                        if (commitErr) return rollback(commitErr);
+                        finished = true;
+                        if (item.name.toLowerCase().includes('raffle ticket')) {
+                          void autoEnterRaffle(userID, item.name, qty);
+                        }
+                        resolve({
+                          item,
+                          quantity: qty,
+                          totalCost,
+                          paymentType: item.price_item_id ? 'item' : 'volts',
+                          paymentItemName: item.price_item_name || null,
+                        });
+                      });
+                    }
+                  );
+                }
+              );
+            });
+          }
+        );
+      });
     });
   });
 }
@@ -2962,12 +3121,12 @@ async function upsertShopItem(price, name, description, quantity) {
  */
 const { format } = require('date-fns'); // ✅ Import date-fns for formatting
 
-async function createRaffle(channelId, name, prize, cost, quantity, winners, endTime) {
+async function createRaffle(channelId, name, prize, cost, quantity, winners, endTime, costItemId = null) {
   return new Promise((resolve, reject) => {
     db.run(
-      `INSERT INTO raffles (channel_id, name, prize, cost, quantity, winners, end_time, is_completed)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
-      [channelId, name, prize, cost, quantity, winners, endTime],
+      `INSERT INTO raffles (channel_id, name, prize, cost, cost_item_id, quantity, winners, end_time, is_completed)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      [channelId, name, prize, cost, costItemId, quantity, winners, endTime],
       function (err) {
         if (err) return reject(err);
 
@@ -2982,15 +3141,17 @@ async function createRaffle(channelId, name, prize, cost, quantity, winners, end
 
         // ✅ Single "upsert" query for the raffle ticket
         const insertUpsert = `
-          INSERT INTO items (name, description, price, isAvailable, isHidden, isRedeemable, quantity)
-          VALUES (?, ?, ?, 1, 0, 0, ?)
+          INSERT INTO items (name, description, price, price_item_id, isAvailable, isHidden, isRedeemable, quantity)
+          VALUES (?, ?, ?, ?, 1, 0, 0, ?)
           ON CONFLICT(name) 
           DO UPDATE SET
             quantity = items.quantity + excluded.quantity,
+            price = excluded.price,
+            price_item_id = excluded.price_item_id,
             isRedeemable = 0
         `;
         
-        db.run(insertUpsert, [ticketName, ticketDesc, cost, quantity], (err2) => {
+        db.run(insertUpsert, [ticketName, ticketDesc, cost, costItemId, quantity], (err2) => {
           if (err2) {
             console.error(`⚠️ Upsert Error for '${ticketName}':`, err2);
             return reject(new Error('🚫 Failed to add or update raffle ticket in the shop.'));
@@ -3006,6 +3167,7 @@ async function createRaffle(channelId, name, prize, cost, quantity, winners, end
               name,
               prize,
               ticketCost: cost,
+              ticketCostItemId: costItemId,
               ticketCapacity: quantity,
               winners,
               endTime,
@@ -3030,9 +3192,11 @@ async function createRaffle(channelId, name, prize, cost, quantity, winners, end
 async function getRaffleByName(name) {
   return new Promise((resolve, reject) => {
     db.get(
-      `SELECT * FROM raffles
-       WHERE name = ?
-       AND end_time > ?`,  // Only fetch active raffles
+      `SELECT r.*, payment.name AS cost_item_name
+       FROM raffles r
+       LEFT JOIN items payment ON payment.itemID = r.cost_item_id
+       WHERE r.name = ?
+       AND r.end_time > ?`,  // Only fetch active raffles
       [name, Date.now()],
       (err, row) => {
         if (err) {
@@ -3149,7 +3313,7 @@ async function recordRaffleTicketPurchase(userID, itemName, quantity = 1) {
                       uniqueKey: `raffle-purchase:${raffle.id}:${userID}:${previousCount}:${newCount}`,
                       eventType: 'raffle_ticket_purchase',
                       userId: userID,
-                      amount: safeQty * Number(raffle.cost || 0),
+                      amount: raffle.cost_item_id ? 0 : safeQty * Number(raffle.cost || 0),
                       quantity: safeQty,
                       source: 'raffle',
                       itemName,
@@ -3157,6 +3321,8 @@ async function recordRaffleTicketPurchase(userID, itemName, quantity = 1) {
                         raffleId: raffle.id,
                         raffleName: raffle.name,
                         ticketCost: Number(raffle.cost || 0),
+                        ticketCostItemId: raffle.cost_item_id || null,
+                        ticketCostItemName: raffle.cost_item_name || null,
                         previousCount,
                         newCount,
                         bonusTickets,
@@ -3212,8 +3378,10 @@ async function applyRafflePurchaseBonus(userID, itemName, quantity = 1) {
 async function getRaffleById(raffle_id) {
   return new Promise((resolve, reject) => {
     db.get(
-      `SELECT * FROM raffles
-       WHERE id = ?`,
+      `SELECT r.*, payment.name AS cost_item_name
+       FROM raffles r
+       LEFT JOIN items payment ON payment.itemID = r.cost_item_id
+       WHERE r.id = ?`,
       [raffle_id],
       (err, row) => {
         if (err) return reject(err);
@@ -3243,10 +3411,11 @@ async function markRaffleCompleted(raffleId) {
 async function getActiveRaffles() {
   return new Promise((resolve, reject) => {
     db.all(
-      `SELECT *
-       FROM raffles
-       WHERE end_time > ?
-       AND COALESCE(is_completed, 0) = 0`,
+      `SELECT r.*, payment.name AS cost_item_name
+       FROM raffles r
+       LEFT JOIN items payment ON payment.itemID = r.cost_item_id
+       WHERE r.end_time > ?
+       AND COALESCE(r.is_completed, 0) = 0`,
       [Date.now()],
       (err, rows) => {
         if (err) return reject(err);
@@ -3259,9 +3428,10 @@ async function getActiveRaffles() {
 async function getPendingRaffles() {
   return new Promise((resolve, reject) => {
     db.all(
-      `SELECT *
-       FROM raffles
-       WHERE COALESCE(is_completed, 0) = 0`,
+      `SELECT r.*, payment.name AS cost_item_name
+       FROM raffles r
+       LEFT JOIN items payment ON payment.itemID = r.cost_item_id
+       WHERE COALESCE(r.is_completed, 0) = 0`,
       (err, rows) => {
         if (err) return reject(err);
         resolve(rows || []);
@@ -3997,6 +4167,7 @@ module.exports = {
   getInventory,
   addItemToInventory,
   updateShopItemQuantity,
+  purchaseShopItem,
   redeemItem,
   logItemRedemption,
   getRaffleParticipants,
