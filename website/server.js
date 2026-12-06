@@ -15,7 +15,7 @@ const {
   readConfiguredTitles,
   validateTitleGiveawayPrize,
 } = require('../commands/giveaway/title-giveaway');
-const { initializeAnalytics } = require('../analytics');
+const { initializeAnalytics, getTriviaAnalytics } = require('../analytics');
 const { registerDirectMessages } = require('./direct-messages');
 const { registerRpsChallenges } = require('./rps-challenges');
 const { createRpsResults } = require('../utils/rpsResults');
@@ -886,7 +886,7 @@ function hasUsableProfileName(username, userId) {
   return Boolean(normalizedName && normalizedName !== normalizedId && !/^\d{15,22}$/.test(normalizedName));
 }
 
-async function resolveAnalyticsNames(topMembers, recent) {
+async function resolveAnalyticsNames(topMembers, recent, triviaWinners) {
   const profileNames = new Map();
   for (const member of topMembers) {
     if (hasUsableProfileName(member.username, member.userID)) {
@@ -895,7 +895,7 @@ async function resolveAnalyticsNames(topMembers, recent) {
   }
 
   const userIds = [...new Set(
-    [...topMembers, ...recent]
+    [...topMembers, ...recent, ...triviaWinners]
       .map((row) => String(row.userID || '').trim())
       .filter(Boolean)
   )];
@@ -930,6 +930,7 @@ async function resolveAnalyticsNames(topMembers, recent) {
   return {
     topMembers: topMembers.map(addDisplayName),
     recent: recent.map(addDisplayName),
+    triviaWinners: triviaWinners.map(addDisplayName),
   };
 }
 
@@ -1091,7 +1092,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
   const { range, since, until } = period;
 
   try {
-    const [balances, native, journal, redemptions, redemptionItems, activity, rewardSources, trendRows, topMembers, recent, meta, rafflePerformance] = await Promise.all([
+    const [balances, native, journal, redemptions, redemptionItems, activity, rewardSources, trendRows, topMembers, recent, meta, rafflePerformance, trivia] = await Promise.all([
       dbGet(`SELECT COUNT(*) AS members, COALESCE(SUM(wallet), 0) AS circulation FROM economy`),
       dbGet(
         `SELECT
@@ -1169,7 +1170,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
            SELECT completed_at AS createdAt, userID, 'Quest completed' AS label, reward_amount AS amount FROM job_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?
            UNION ALL SELECT completed_at, userID, 'X quest completed', reward_amount FROM x_quest_submissions WHERE status = 'completed' AND COALESCE(completed_at, 0) >= ? AND completed_at < ?
            UNION ALL SELECT rewarded_at, userID, 'DAO call reward', reward_amount FROM dao_call_attendance WHERE rewarded_at >= ? AND rewarded_at < ?
-           UNION ALL SELECT created_at, user_id, REPLACE(source, '_', ' '), CASE WHEN event_type IN ('earned','spent','transferred') THEN amount ELSE 0 END FROM analytics_events WHERE created_at >= ? AND created_at < ? AND source NOT IN ('quest','x_quest','dao_call')
+           UNION ALL SELECT created_at, user_id, REPLACE(source, '_', ' '), CASE WHEN event_type IN ('earned','spent','transferred') THEN amount ELSE 0 END FROM analytics_events WHERE created_at >= ? AND created_at < ? AND source NOT IN ('quest','x_quest','dao_call') AND event_type <> 'trivia_question_asked'
            UNION ALL SELECT created_at, userID, 'Item redeemed', 0 FROM item_redemptions WHERE created_at >= ? AND created_at < ?
          ) ORDER BY createdAt DESC LIMIT 20`,
         Array(5).fill([since, until]).flat()
@@ -1200,17 +1201,19 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
          GROUP BY r.id
          ORDER BY isCompleted, COALESCE(completion.created_at * 1000, r.end_time) DESC, r.id DESC`
       ),
+      getTriviaAnalytics(db, period),
     ]);
 
     const nativeEarned = Number(native.questEarned) + Number(native.xQuestEarned) + Number(native.callEarned);
     const collectionStartedAt = Number(meta?.value || now);
-    const namedActivity = await resolveAnalyticsNames(topMembers, recent);
+    const namedActivity = await resolveAnalyticsNames(topMembers, recent, trivia.winners);
     const progressionAnalytics = await dbHelpers.getAdminProgressionAnalytics(since, until);
     return res.json({
       range,
       period: { from: period.from || null, to: period.to || null, since, until },
       generatedAt: now,
       collectionStartedAt,
+      trivia: { questionsAsked: trivia.questionsAsked, winners: namedActivity.triviaWinners },
       summary: {
         earned: nativeEarned + Number(journal.earned),
         spent: Number(journal.spent),

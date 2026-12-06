@@ -95,4 +95,28 @@ function recordRaffleCompletion(db, raffle, { tickets, participants, winners }) 
   });
 }
 
-module.exports = { initializeAnalytics, recordAnalyticsEvent, recordRaffleCompletion };
+function getTriviaAnalytics(db, { since, until }) {
+  return new Promise((resolve, reject) => {
+    db.all(
+      `SELECT event_type AS eventType,
+              CASE WHEN event_type = 'earned' THEN user_id END AS userID,
+              COUNT(*) AS count
+       FROM analytics_events
+       WHERE source = 'trivia' AND created_at >= ? AND created_at < ?
+         AND (event_type = 'trivia_question_asked' OR (event_type = 'earned' AND user_id IS NOT NULL))
+       GROUP BY eventType, userID
+       ORDER BY count DESC, userID ASC`,
+      [since, until],
+      (error, rows) => {
+        if (error) return reject(error);
+        resolve({
+          questionsAsked: rows.find((row) => row.eventType === 'trivia_question_asked')?.count ?? 0,
+          winners: rows.filter((row) => row.eventType === 'earned')
+            .map(({ userID, count }) => ({ userID, wins: count })),
+        });
+      }
+    );
+  });
+}
+
+module.exports = { initializeAnalytics, recordAnalyticsEvent, recordRaffleCompletion, getTriviaAnalytics };

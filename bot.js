@@ -88,6 +88,7 @@ const {
   awardXP,
   awardCappedXP,
   progressionConfig,
+  trackAnalyticsEvent,
 } = require('./db');
 
 // Safe chunked timer — handles giveaways longer than Node's 24.8 day setTimeout cap
@@ -1409,6 +1410,12 @@ async function askTriviaQuestion(channel, transmissionMessage, rewardAmount) {
   }
 
   const questionMessage = await channel.send(`🎲 **${trivia.question}**`);
+  void trackAnalyticsEvent({
+    eventType: 'trivia_question_asked',
+    source: 'trivia',
+    uniqueKey: `trivia-question:${questionMessage.id}`,
+    createdAt: Math.floor(questionMessage.createdTimestamp / 1000),
+  });
   console.log(`🧠 Trivia #${triviaCountToday} asked: ${trivia.question}`);
 
   const usersWhoReplied = new Set();

@@ -2316,6 +2316,15 @@ async function loadAdminAnalytics() {
       `<div class="analytics-row"><span>${escapeHtml(label)}</span><strong>${formatAnalyticsNumber(value)}</strong></div>`
     ).join('');
 
+    const trivia = data.trivia;
+    document.getElementById('analyticsTrivia').innerHTML = `
+      <div class="analytics-row"><span>Questions asked</span><strong>${formatAnalyticsNumber(trivia.questionsAsked)}</strong></div>
+      <p class="analytics-muted">Question counts start when tracking was enabled.</p>
+      ${trivia.winners.length ? trivia.winners.map((winner) => `
+        <div class="analytics-row"><span>${escapeHtml(winner.displayName)}</span><strong>${formatAnalyticsNumber(winner.wins)} ${winner.wins === 1 ? 'win' : 'wins'}</strong></div>
+      `).join('') : '<p class="analytics-muted">No trivia wins in this range.</p>'}
+    `;
+
     document.getElementById('analyticsMembers').innerHTML = data.topMembers.length
       ? data.topMembers.map((member) => `<div class="analytics-row"><span>${escapeHtml(member.displayName || member.username || member.userID)}</span><strong>${formatAnalyticsNumber(member.actions)} actions</strong></div>`).join('')
       : '<p class="analytics-muted">No member activity in this range.</p>';

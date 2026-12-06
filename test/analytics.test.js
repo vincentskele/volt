@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const sqlite3 = require('sqlite3').verbose();
-const { initializeAnalytics, recordAnalyticsEvent, recordRaffleCompletion } = require('../analytics');
+const { initializeAnalytics, recordAnalyticsEvent, recordRaffleCompletion, getTriviaAnalytics } = require('../analytics');
 
 function all(db, sql, params = []) {
   return new Promise((resolve, reject) => db.all(sql, params, (error, rows) => error ? reject(error) : resolve(rows)));
@@ -39,6 +39,37 @@ test('analytics write failures resolve without interrupting callers', async () =
   const recorded = await recordAnalyticsEvent(db, { eventType: 'earned', amount: 5, source: 'test' });
   assert.equal(recorded, false);
   await close(db);
+});
+
+test('trivia analytics counts unanswered questions and ranks winners within the selected period', async (t) => {
+  const db = new sqlite3.Database(':memory:');
+  t.after(() => close(db));
+  initializeAnalytics(db);
+  const events = [
+    ['question-1', 'trivia_question_asked', null, 100],
+    ['question-1', 'trivia_question_asked', null, 100],
+    ['question-2', 'trivia_question_asked', null, 110],
+    ['question-3', 'trivia_question_asked', null, 120],
+    ['question-4', 'trivia_question_asked', null, 130],
+    ['win-1', 'earned', 'alice', 101],
+    ['win-2', 'earned', 'alice', 111],
+    ['win-3', 'earned', 'bob', 121],
+    ['old-win', 'earned', 'bob', 99],
+    ['next-question', 'trivia_question_asked', null, 200],
+    ['next-win', 'earned', 'bob', 200],
+  ];
+  for (const [uniqueKey, eventType, userId, createdAt] of events) {
+    await recordAnalyticsEvent(db, { uniqueKey, eventType, userId, createdAt, source: 'trivia' });
+  }
+
+  assert.deepEqual(await getTriviaAnalytics(db, { since: 100, until: 200 }), {
+    questionsAsked: 4,
+    winners: [{ userID: 'alice', wins: 2 }, { userID: 'bob', wins: 1 }],
+  });
+  assert.deepEqual(await getTriviaAnalytics(db, { since: 0, until: 100 }), {
+    questionsAsked: 0,
+    winners: [{ userID: 'bob', wins: 1 }],
+  });
 });
 
 test('completed raffle totals survive purchase changes and repeat completion', async (t) => {
