@@ -7939,6 +7939,7 @@ const titleOrder = [
 function renderUserHoldings(holder) {
   const grid = document.getElementById('userHoldingsGrid');
   const viewButton = document.getElementById('viewSolariansButton');
+  const downloadButton = document.getElementById('downloadSolariansButton');
 
   if (!grid) return;
 
@@ -7951,6 +7952,14 @@ function renderUserHoldings(holder) {
       `View All ${tokens.length} Solarian${tokens.length === 1 ? '' : 's'}`
     );
     viewButton.disabled = tokens.length === 0;
+  }
+  if (downloadButton) {
+    const imageCount = tokens.filter((token) => token?.metadata?.image).length;
+    downloadButton.innerHTML = buildButtonIconMarkup(
+      'fa-solid fa-download',
+      `Download Grid (${imageCount})`
+    );
+    downloadButton.disabled = imageCount === 0;
   }
 
   grid.innerHTML = '';
@@ -8127,6 +8136,146 @@ function renderSolarianMosaic(tokens) {
   });
   if (currentSolarianMosaicTokens.length > currentSolarianMosaicRenderedCount) {
     mosaicGrid.addEventListener('scroll', handleSolarianMosaicScroll);
+  }
+}
+
+function loadSolarianExportImage(imageUrl) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.crossOrigin = 'anonymous';
+    image.referrerPolicy = 'no-referrer';
+    image.addEventListener('load', () => resolve(image), { once: true });
+    image.addEventListener('error', () => reject(new Error(`Could not load ${imageUrl}`)), { once: true });
+    image.src = imageUrl;
+  });
+}
+
+async function loadSolarianExportImages(tokens, onProgress) {
+  const images = new Array(tokens.length).fill(null);
+  let nextIndex = 0;
+  let completed = 0;
+  const workerCount = Math.min(6, tokens.length);
+
+  const worker = async () => {
+    while (nextIndex < tokens.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      try {
+        images[index] = await loadSolarianExportImage(tokens[index].metadata.image);
+      } catch (error) {
+        console.warn('Solarian grid export skipped an image:', error);
+      } finally {
+        completed += 1;
+        onProgress(completed, tokens.length);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, worker));
+  return images;
+}
+
+function canvasToPngBlob(canvas) {
+  return new Promise((resolve, reject) => {
+    try {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('The browser could not create the PNG.'));
+      }, 'image/png');
+    } catch (error) {
+      reject(error);
+    }
+  });
+}
+
+async function downloadSolarianGrid(tokens, button) {
+  const exportTokens = Array.isArray(tokens)
+    ? tokens.filter((token) => token?.metadata?.image)
+    : [];
+  if (!exportTokens.length || !button) return;
+
+  const setButtonLabel = (label) => {
+    button.innerHTML = buildButtonIconMarkup('fa-solid fa-download', label);
+  };
+  button.disabled = true;
+  setButtonLabel(`Preparing 0/${exportTokens.length}`);
+
+  try {
+    const images = await loadSolarianExportImages(exportTokens, (completed, total) => {
+      setButtonLabel(`Preparing ${completed}/${total}`);
+    });
+
+    // Keep the result landscape-oriented while staying inside broadly supported
+    // browser canvas limits. Animated sources are intentionally captured as stills.
+    const columns = Math.max(1, Math.ceil(Math.sqrt(exportTokens.length * (16 / 9))));
+    const rows = Math.ceil(exportTokens.length / columns);
+    const maxDimension = 6144;
+    const maxPixelArea = 32000000;
+    const tileSize = Math.max(1, Math.min(
+      320,
+      Math.floor(maxDimension / columns),
+      Math.floor(maxDimension / rows),
+      Math.floor(Math.sqrt(maxPixelArea / (columns * rows)))
+    ));
+    const gap = Math.max(1, Math.round(tileSize * 0.0125));
+    const canvas = document.createElement('canvas');
+    canvas.width = (columns * tileSize) + ((columns + 1) * gap);
+    canvas.height = (rows * tileSize) + ((rows + 1) * gap);
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Canvas is not supported by this browser.');
+
+    context.fillStyle = '#242a3d';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    images.forEach((image, index) => {
+      const column = index % columns;
+      const row = Math.floor(index / columns);
+      const x = gap + (column * (tileSize + gap));
+      const y = gap + (row * (tileSize + gap));
+
+      if (!image) {
+        context.fillStyle = '#343b52';
+        context.fillRect(x, y, tileSize, tileSize);
+        return;
+      }
+
+      const scale = Math.min(tileSize / image.naturalWidth, tileSize / image.naturalHeight);
+      const width = image.naturalWidth * scale;
+      const height = image.naturalHeight * scale;
+      context.drawImage(
+        image,
+        x + ((tileSize - width) / 2),
+        y + ((tileSize - height) / 2),
+        width,
+        height
+      );
+    });
+
+    setButtonLabel('Creating PNG');
+    const pngBlob = await canvasToPngBlob(canvas);
+    const downloadUrl = URL.createObjectURL(pngBlob);
+    const link = document.createElement('a');
+    const ownerName = safeText(currentProfileUsername, 'solarians')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'solarians';
+    link.href = downloadUrl;
+    link.download = `${ownerName}-solarian-grid.png`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+
+    const failedCount = images.filter((image) => !image).length;
+    if (failedCount) {
+      showStyledAlert(`Downloaded the grid. ${failedCount} image${failedCount === 1 ? '' : 's'} could not be loaded.`, 5000);
+    }
+  } catch (error) {
+    console.error('Failed to download Solarian grid:', error);
+    showStyledAlert('Could not create the image grid. Please try again.', 5000);
+  } finally {
+    button.disabled = false;
+    setButtonLabel(`Download Grid (${exportTokens.length})`);
   }
 }
 
@@ -9642,6 +9791,7 @@ async function fetchInventory() {
 
   const viewSolariansButton = document.getElementById('viewSolariansButton');
   const closeSolariansButton = document.getElementById('closeSolariansButton');
+  const downloadSolariansButton = document.getElementById('downloadSolariansButton');
   const solarianMosaic = document.getElementById('solarianMosaic');
   if (viewSolariansButton && solarianMosaic) {
     viewSolariansButton.addEventListener('click', () => {
@@ -9653,6 +9803,12 @@ async function fetchInventory() {
   if (closeSolariansButton && solarianMosaic) {
     closeSolariansButton.addEventListener('click', () => {
       solarianMosaic.classList.add('mosaic-hidden');
+    });
+  }
+
+  if (downloadSolariansButton) {
+    downloadSolariansButton.addEventListener('click', () => {
+      downloadSolarianGrid(currentUserTokens, downloadSolariansButton);
     });
   }
 

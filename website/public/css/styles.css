@@ -3483,9 +3483,14 @@ code {
     width: min(90vw, 320px);
   }
 
-  #closeSolariansButton {
+  .solarian-mosaic-actions {
     align-self: center;
     width: min(260px, 90%);
+    flex-direction: column;
+  }
+
+  .solarian-mosaic-actions .btn {
+    width: 100%;
   }
 
   .solarian-mosaic-grid {
@@ -3536,6 +3541,20 @@ code {
   flex-direction: column;
   gap: 10px;
   align-items: stretch;
+}
+
+.solarian-mosaic-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.solarian-mosaic-actions .btn {
+  flex: 1;
+}
+
+.solarian-mosaic-actions .btn:disabled {
+  cursor: wait;
+  opacity: 0.72;
 }
 
 .solarian-mosaic-grid {
