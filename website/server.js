@@ -2728,6 +2728,28 @@ app.post('/api/admin/submissions/:submissionId/complete', authenticateToken, req
   }
 });
 
+app.post('/api/admin/submissions/:submissionId/fail', authenticateToken, requireAdmin, async (req, res) => {
+  const submissionId = Number(req.params.submissionId);
+  if (!/^\d+$/.test(req.params.submissionId) || !Number.isSafeInteger(submissionId) || submissionId < 1) {
+    return res.status(400).json({ message: 'Invalid submission ID.' });
+  }
+
+  try {
+    const result = await dbRunWithChanges(
+      `UPDATE job_submissions SET status = 'failed'
+       WHERE submission_id = ? AND status = 'pending'`,
+      [submissionId]
+    );
+    if (!result.changes) {
+      return res.status(404).json({ message: 'This submission is no longer pending.' });
+    }
+    return res.json({ message: 'Quest marked failed and removed from pending review.' });
+  } catch (error) {
+    console.error('Error failing submission:', error);
+    return res.status(500).json({ message: 'Failed to update submission.' });
+  }
+});
+
 app.post('/api/admin/x-submissions/:userID/complete', authenticateToken, requireAdmin, async (req, res) => {
   const userID = String(req.params.userID || '').trim();
   const totalReward = Number(req.body?.totalReward);
