@@ -4856,6 +4856,7 @@ header h1 {
   text-align: left;
 }
 .analytics-row > strong { flex: 0 0 auto; text-align: right; }
+.analytics-item-breakdown { display: block; margin-top: 3px; color: #9ca3af; }
 .analytics-row:last-child, .analytics-event:last-child { border-bottom: 0; }
 .analytics-event { flex-direction: column; gap: 2px; }
 .analytics-event strong, .analytics-event small { overflow-wrap: anywhere; }

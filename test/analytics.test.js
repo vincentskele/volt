@@ -3,7 +3,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const sqlite3 = require('sqlite3').verbose();
-const { initializeAnalytics, recordAnalyticsEvent, recordRaffleCompletion, getTriviaAnalytics } = require('../analytics');
+const {
+  initializeAnalytics,
+  recordAnalyticsEvent,
+  recordRaffleCompletion,
+  getTriviaAnalytics,
+  getSpecialItemDistribution,
+} = require('../analytics');
 
 function all(db, sql, params = []) {
   return new Promise((resolve, reject) => db.all(sql, params, (error, rows) => error ? reject(error) : resolve(rows)));
@@ -95,4 +101,29 @@ test('completed raffle totals survive purchase changes and repeat completion', a
     endTime: 1000, tickets: 1610, participants: 2, winners: 1,
     ticketsSold: 1598, uniqueBuyers: 2, bonusTickets: 12,
   });
+});
+
+test('special item distribution combines current inventory and redeemed items', async (t) => {
+  const db = new sqlite3.Database(':memory:');
+  t.after(() => close(db));
+  await all(db, 'CREATE TABLE items (itemID INTEGER PRIMARY KEY, name TEXT)');
+  await all(db, 'CREATE TABLE inventory (userID TEXT, itemID INTEGER, quantity INTEGER)');
+  await all(db, 'CREATE TABLE item_redemptions (item_name TEXT)');
+  await all(db, 'CREATE TABLE analytics_events (source TEXT, metadata_json TEXT)');
+  await all(db, `INSERT INTO items VALUES
+    (1, 'Solarian'), (2, 'Food Party Voucher'), (3, 'Collector Coupon'), (4, 'Other')`);
+  await all(db, `INSERT INTO inventory VALUES
+    ('alice', 1, 2), ('bob', 1, 1), ('alice', 2, 4), ('bob', 3, 3), ('alice', 4, 99)`);
+  await all(db, `INSERT INTO item_redemptions VALUES
+    ('Solarian'), ('Food Party'), ('Food Party Voucher'), ('Collector Coupons'), ('Other')`);
+  await all(db, `INSERT INTO analytics_events VALUES
+    ('shop_purchase', '{"paymentType":"item","paymentItemName":"Collector Coupon","paymentAmount":2}'),
+    ('shop_purchase', '{"paymentType":"volts","paymentItemName":null,"paymentAmount":100}'),
+    ('other', '{"paymentType":"item","paymentItemName":"Collector Coupon","paymentAmount":50}')`);
+
+  assert.deepEqual(await getSpecialItemDistribution(db), [
+    { name: 'Solarians', givenOut: 4, inInventory: 3, redeemed: 1, usedAsPayment: 0 },
+    { name: 'Food Parties', givenOut: 6, inInventory: 4, redeemed: 2, usedAsPayment: 0 },
+    { name: 'Collector Coupons', givenOut: 6, inInventory: 3, redeemed: 1, usedAsPayment: 2 },
+  ]);
 });

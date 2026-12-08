@@ -119,4 +119,90 @@ function getTriviaAnalytics(db, { since, until }) {
   });
 }
 
-module.exports = { initializeAnalytics, recordAnalyticsEvent, recordRaffleCompletion, getTriviaAnalytics };
+const SPECIAL_ITEM_TARGETS = [
+  { name: 'Solarians', aliases: ['solarian'] },
+  { name: 'Food Parties', aliases: ['food party', 'food party voucher'] },
+  { name: 'Collector Coupons', aliases: ['collector coupon', 'collector coupons'] },
+];
+
+// Inventory has no issuance journal predating analytics. For these redeemable
+// items, current inventory plus the append-only redemption log is the most
+// complete lifetime count available and remains stable when items are transferred.
+function getSpecialItemDistribution(db) {
+  const aliases = SPECIAL_ITEM_TARGETS.flatMap((target) => target.aliases);
+  const placeholders = aliases.map(() => '?').join(', ');
+
+  return new Promise((resolve, reject) => {
+    db.all(
+      `SELECT item_key, SUM(inInventory) AS inInventory, SUM(redeemed) AS redeemed,
+              SUM(usedAsPayment) AS usedAsPayment
+       FROM (
+         SELECT LOWER(TRIM(i.name)) AS item_key,
+                COALESCE(SUM(inv.quantity), 0) AS inInventory,
+                0 AS redeemed,
+                0 AS usedAsPayment
+           FROM inventory inv
+           JOIN items i ON i.itemID = inv.itemID
+          WHERE LOWER(TRIM(i.name)) IN (${placeholders})
+            AND inv.quantity > 0
+          GROUP BY LOWER(TRIM(i.name))
+         UNION ALL
+         SELECT LOWER(TRIM(item_name)) AS item_key,
+                0 AS inInventory,
+                COUNT(*) AS redeemed,
+                0 AS usedAsPayment
+           FROM item_redemptions
+          WHERE LOWER(TRIM(item_name)) IN (${placeholders})
+          GROUP BY LOWER(TRIM(item_name))
+         UNION ALL
+         SELECT LOWER(TRIM(json_extract(metadata_json, '$.paymentItemName'))) AS item_key,
+                0 AS inInventory,
+                0 AS redeemed,
+                COALESCE(SUM(json_extract(metadata_json, '$.paymentAmount')), 0) AS usedAsPayment
+           FROM analytics_events
+          WHERE source = 'shop_purchase'
+            AND json_valid(metadata_json)
+            AND json_extract(metadata_json, '$.paymentType') = 'item'
+            AND LOWER(TRIM(json_extract(metadata_json, '$.paymentItemName'))) IN (${placeholders})
+          GROUP BY LOWER(TRIM(json_extract(metadata_json, '$.paymentItemName')))
+       )
+       GROUP BY item_key`,
+      [...aliases, ...aliases, ...aliases],
+      (error, rows) => {
+        if (error) return reject(error);
+
+        const totals = new Map((rows || []).map((row) => [row.item_key, {
+          inInventory: Number(row.inInventory) || 0,
+          redeemed: Number(row.redeemed) || 0,
+          usedAsPayment: Number(row.usedAsPayment) || 0,
+        }]));
+        resolve(SPECIAL_ITEM_TARGETS.map((target) => {
+          const counts = target.aliases.reduce((sum, alias) => {
+            const count = totals.get(alias);
+            if (count) {
+              sum.inInventory += count.inInventory;
+              sum.redeemed += count.redeemed;
+              sum.usedAsPayment += count.usedAsPayment;
+            }
+            return sum;
+          }, { inInventory: 0, redeemed: 0, usedAsPayment: 0 });
+          return {
+            name: target.name,
+            givenOut: counts.inInventory + counts.redeemed + counts.usedAsPayment,
+            inInventory: counts.inInventory,
+            redeemed: counts.redeemed,
+            usedAsPayment: counts.usedAsPayment,
+          };
+        }));
+      }
+    );
+  });
+}
+
+module.exports = {
+  initializeAnalytics,
+  recordAnalyticsEvent,
+  recordRaffleCompletion,
+  getTriviaAnalytics,
+  getSpecialItemDistribution,
+};

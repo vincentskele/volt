@@ -2294,6 +2294,19 @@ async function loadAdminAnalytics() {
     ];
     renderAnalyticsStats('analyticsSummary', stats, data.redemptionItems || []);
 
+    const specialItems = Array.isArray(data.specialItems) ? data.specialItems : [];
+    const specialItemsElement = document.getElementById('analyticsSpecialItems');
+    if (specialItemsElement) {
+      specialItemsElement.innerHTML = specialItems.length
+        ? specialItems.map((item) => `
+          <div class="analytics-row">
+            <span>${escapeHtml(item.name)}<small class="analytics-item-breakdown">${formatAnalyticsNumber(item.inInventory)} unclaimed · ${formatAnalyticsNumber(item.redeemed)} redeemed · ${formatAnalyticsNumber(item.usedAsPayment)} spent</small></span>
+            <strong>${formatAnalyticsNumber(item.givenOut)}</strong>
+          </div>
+        `).join('')
+        : '<p class="analytics-muted">No special-item totals are available.</p>';
+    }
+
     const progression = data.progression || {};
     const progressionElement = document.getElementById('analyticsProgression');
     if (progressionElement) {

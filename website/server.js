@@ -15,7 +15,7 @@ const {
   readConfiguredTitles,
   validateTitleGiveawayPrize,
 } = require('../commands/giveaway/title-giveaway');
-const { initializeAnalytics, getTriviaAnalytics } = require('../analytics');
+const { initializeAnalytics, getTriviaAnalytics, getSpecialItemDistribution } = require('../analytics');
 const { registerDirectMessages } = require('./direct-messages');
 const { registerRpsChallenges } = require('./rps-challenges');
 const { createRpsResults } = require('../utils/rpsResults');
@@ -1092,7 +1092,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
   const { range, since, until } = period;
 
   try {
-    const [balances, native, journal, redemptions, redemptionItems, activity, rewardSources, trendRows, topMembers, recent, meta, rafflePerformance, trivia] = await Promise.all([
+    const [balances, native, journal, redemptions, redemptionItems, activity, rewardSources, trendRows, topMembers, recent, meta, rafflePerformance, trivia, specialItems] = await Promise.all([
       dbGet(`SELECT COUNT(*) AS members, COALESCE(SUM(wallet), 0) AS circulation FROM economy`),
       dbGet(
         `SELECT
@@ -1205,6 +1205,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
          ORDER BY isCompleted, COALESCE(completion.created_at * 1000, r.end_time) DESC, r.id DESC`
       ),
       getTriviaAnalytics(db, period),
+      getSpecialItemDistribution(db),
     ]);
 
     const nativeEarned = Number(native.questEarned) + Number(native.xQuestEarned) + Number(native.callEarned);
@@ -1262,6 +1263,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
       }),
       rewardSources: rewardSources.map((row) => ({ source: row.source, amount: Number(row.amount) })),
       redemptionItems: redemptionItems.map((row) => ({ name: row.name, quantity: Number(row.quantity) })),
+      specialItems,
       trends: trendRows.map((row) => ({ day: row.day, earned: Number(row.earned), spent: Number(row.spent) })),
       topMembers: namedActivity.topMembers.map((row) => ({ ...row, actions: Number(row.actions), volts: Number(row.volts) })),
       recent: namedActivity.recent.map((row) => ({ ...row, amount: Number(row.amount || 0), createdAt: Number(row.createdAt) })),
@@ -3572,6 +3574,14 @@ function authenticateToken(req, res, next) {
     if (err) {
       return res.status(401).json({ message: "Invalid token." });
     }
+    if (user.expedition === true && ![
+      'GET /api/admin/check',
+      'GET /api/chat/rooms',
+      'GET /api/chat/messages',
+      'POST /api/chat/messages',
+    ].includes(`${req.method} ${req.path}`)) {
+      return res.status(403).json({ message: 'This session is limited to Expeditions.' });
+    }
     req.user = user;
     next();
   });
@@ -3966,6 +3976,41 @@ app.post("/api/login", async (req, res) => {
   } catch (error) {
     console.error("❌ Error during login:", error);
     return res.status(500).json({ message: "Internal server error." });
+  }
+});
+
+app.post('/auth/expedition/discord', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const applicationId = process.env.EXPEDITION_DISCORD_CLIENT_ID || DISCORD_CLIENT_ID;
+  if (!applicationId || !process.env.JWT_SECRET || SECRET_KEY === 'your-very-secure-secret') {
+    return res.sendStatus(503);
+  }
+  const authorization = req.get('authorization') || '';
+  if (!/^Bearer [A-Za-z0-9._~-]{1,2048}$/.test(authorization)) return res.sendStatus(401);
+
+  try {
+    const response = await fetch('https://discord.com/api/v10/oauth2/@me', {
+      headers: { Authorization: authorization },
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
+    });
+    if ([401, 403].includes(response.status)) return res.sendStatus(401);
+    if (!response.ok) return res.sendStatus(502);
+
+    const { application, user } = await response.json();
+    if (application?.id !== applicationId || !/^\d{15,25}$/.test(user?.id || '') || user.bot) {
+      return res.sendStatus(401);
+    }
+    if (!await userHasAllowedRoleById(user.id)) return res.sendStatus(403);
+    const profile = await ensureEconomyProfileForDiscordUser(user.id);
+    if (!profile) return res.sendStatus(403);
+
+    const username = profile.username || user.username;
+    const token = jwt.sign({ userId: profile.userID, username, expedition: true }, SECRET_KEY, { expiresIn: '24h' });
+    return res.json({ userId: profile.userID, username, token });
+  } catch (error) {
+    console.error('Expedition Discord sign-in failed:', error.message);
+    return res.sendStatus(502);
   }
 });
 
