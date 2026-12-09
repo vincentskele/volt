@@ -12,6 +12,7 @@ const {
 } = require('./utils/voiceRewardWindow');
 const { UPDATES_REWARD_CHANNEL_ID, resolveReactionRewardChannelIds } = require('./announcement-config');
 const { createVoltBombService, isVoltBombChannel, resolveVoltBombConfig } = require('./volt-bomb');
+const { createWelcomeService, hasVoltRole } = require('./welcome-members');
 
 /**
  * Capture the last 160 structured console entries for the dashboard.
@@ -124,6 +125,7 @@ const client = new Client({
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildMessageReactions,
     GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildMembers,
 
   ],
   partials: [Partials.Message, Partials.Channel, Partials.Reaction],
@@ -157,6 +159,23 @@ for (const file of eventFiles) {
 const ALLOWED_ROLES = process.env.ALLOWED_ROLES
   ? process.env.ALLOWED_ROLES.split(',').map(role => role.trim())
   : [];
+
+const welcomeService = createWelcomeService({ db: sqliteDb, databaseReady });
+function handleWelcomeError(error) {
+  console.error('Volt welcome event failed:', error);
+}
+client.on('guildMemberAdd', (member) => {
+  welcomeService.recognize(member, { atJoin: true }).catch(handleWelcomeError);
+});
+client.on('guildMemberUpdate', (before, after) => {
+  const hadRole = hasVoltRole(before, welcomeService.roleIds);
+  const hasRole = hasVoltRole(after, welcomeService.roleIds);
+  if (!hadRole && hasRole) welcomeService.recognize(after).catch(handleWelcomeError);
+  if (hadRole && !hasRole) welcomeService.lose(after).catch(handleWelcomeError);
+});
+client.on('guildMemberRemove', (member) => {
+  welcomeService.lose(member).catch(handleWelcomeError);
+});
 
 if (ALLOWED_ROLES.length > 0) {
   console.log(`🚦 Bot is filtering by allowed roles: ${ALLOWED_ROLES.join(', ')}`);
