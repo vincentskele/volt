@@ -10,6 +10,42 @@ function hasVoltRole(member, roleIds) {
   return [...member.roles.cache.keys()].some((id) => roleIds.has(id));
 }
 
+const TITLE_CHANNELS = [
+  ['Drone', 'DRONE'],
+  ['Administrator', 'ADMINISTRATOR'],
+  ['Squad Leader', 'SQUAD_LEADER'],
+  ['Guard', 'GUARD'],
+  ['Prospector', 'PROSPECTOR'],
+  ['Monitor', 'MONITOR'],
+  ['Pilot', 'PILOT'],
+  ['Spy', 'SPY'],
+  ['Commander', 'COMMANDER'],
+  ['Collector', 'COLLECTOR_GIVEAWAY_CHANNEL_ID'],
+];
+
+function introductoryMessage(member, config, history) {
+  const roleNames = new Set([...member.roles.cache.values()].map((role) => role.name?.toLowerCase()));
+  const titleChannels = TITLE_CHANNELS
+    .filter(([name, key]) => roleNames.has(name.toLowerCase()) && /^\d{17,20}$/.test(config[key] || ''))
+    .map(([, key]) => `<#${config[key]}>`);
+  const giveawaysId = config.GIVEAWAYS_CHANNEL_ID || config.WEBUI_GIVEAWAY_CHANNELID;
+  const lines = [];
+  if (history?.last_lost_at) {
+    lines.push(`You used to be here in <t:${Math.floor(history.first_recognized_at / 1000)}:D>, but I haven't seen you since <t:${Math.floor(history.last_lost_at / 1000)}:D>.`, '');
+  }
+  lines.push('Explore the Solarians world: https://solarians.world');
+  if (titleChannels.length) {
+    lines.push(`🏷️ Join the title giveaway channels for your roles: ${titleChannels.join(', ')}.`);
+  } else {
+    lines.push('🏷️ When you earn a title role, check its matching title giveaway channel.');
+  }
+  if (/^\d{17,20}$/.test(giveawaysId || '')) {
+    lines.push(`🎉 Check out <#${giveawaysId}> for more giveaways.`);
+  }
+  lines.push('⚡ Use Volts to buy raffle tickets. Every month, funds are allocated to bid on or buy Solarians to raffle.');
+  return lines.join('\n');
+}
+
 function run(db, sql, params = []) {
   return new Promise((resolve, reject) => db.run(sql, params, (error) => error ? reject(error) : resolve()));
 }
@@ -52,12 +88,26 @@ function createWelcomeService({ db, databaseReady, config = process.env, logger 
     return channel?.isTextBased() && typeof channel.send === 'function' ? channel : null;
   }
 
-  function messageFor(member, history) {
+  function headingFor(member, history) {
     const mention = `<@${member.id}>`;
     if (history.last_lost_at) {
-      return `Welcome back, ${mention}! You used to be here in <t:${Math.floor(history.first_recognized_at / 1000)}:D>, but I haven't seen you since <t:${Math.floor(history.last_lost_at / 1000)}:D>.`;
+      return `Welcome back to Solarians - RoboDAO, ${mention}!`;
     }
-    return `Welcome to Volt, ${mention}!`;
+    return `Welcome to Solarians - RoboDAO, ${mention}!`;
+  }
+
+  async function sendWelcome(member, channel, history) {
+    const files = fs.existsSync(path.resolve(imagePath))
+      ? [new AttachmentBuilder(path.resolve(imagePath))] : [];
+    await channel.send({
+      content: headingFor(member, history),
+      files,
+      allowedMentions: { users: [member.id] },
+    });
+    await channel.send({
+      content: introductoryMessage(member, config, history),
+      allowedMentions: { parse: [] },
+    });
   }
 
   async function recognize(member, { atJoin = false } = {}) {
@@ -78,13 +128,7 @@ function createWelcomeService({ db, databaseReady, config = process.env, logger 
         logger.warn(`Volt welcome skipped: no text channel for guild ${member.guild.id}.`);
         return;
       }
-      const files = fs.existsSync(path.resolve(imagePath))
-        ? [new AttachmentBuilder(path.resolve(imagePath))] : [];
-      await channel.send({
-        content: messageFor(member, old || { first_recognized_at: first }),
-        files,
-        allowedMentions: { users: [member.id] },
-      });
+      await sendWelcome(member, channel, old || { first_recognized_at: first });
       await run(db, 'UPDATE volt_member_history SET welcomed_at = ? WHERE guild_id = ? AND user_id = ?', [Date.now(), member.guild.id, member.id]);
     });
   }
@@ -98,7 +142,7 @@ function createWelcomeService({ db, databaseReady, config = process.env, logger 
     });
   }
 
-  return { recognize, lose, roleIds, ready };
+  return { recognize, lose, preview: (member, channel) => sendWelcome(member, channel, {}), roleIds, ready };
 }
 
-module.exports = { createWelcomeService, hasVoltRole, parseIds };
+module.exports = { createWelcomeService, hasVoltRole, introductoryMessage, parseIds };

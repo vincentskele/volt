@@ -10,24 +10,60 @@ test('greets once on recognition and uses first and last dates on return', async
   const guild = { id: 'guild', systemChannelId: 'welcome', channels: { cache: new Map([['welcome', channel]]) } };
   const member = (roles, joinedTimestamp = 1_700_000_000_000) => ({
     id: 'user', user: { bot: false }, guild, joinedTimestamp,
-    roles: { cache: new Map(roles.map((id) => [id, { id }])) },
+    roles: { cache: new Map(roles.map((id) => [id, { id, name: id }])) },
   });
-  const service = createWelcomeService({ db, databaseReady: Promise.resolve(), config: { WELCOME_ROLE_IDS: 'volt' } });
+  const service = createWelcomeService({ db, databaseReady: Promise.resolve(), config: {
+    WELCOME_ROLE_IDS: 'volt', DRONE: '1467824463964799070', WEBUI_GIVEAWAY_CHANNELID: '1220407419604176906',
+  } });
   try {
-    await service.recognize(member(['volt']), { atJoin: true });
-    await service.recognize(member(['volt']));
-    assert.equal(messages.length, 1);
-    assert.match(messages[0].content, /^Welcome to Volt, <@user>!/);
+    await service.recognize(member(['volt', 'Drone']), { atJoin: true });
+    await service.recognize(member(['volt', 'Drone']));
+    assert.equal(messages.length, 2);
+    assert.match(messages[0].content, /^Welcome to Solarians - RoboDAO, <@user>!/);
+    assert.equal(messages[0].files.length, 1);
     assert.deepEqual(messages[0].allowedMentions, { users: ['user'] });
+    assert.match(messages[1].content, /https:\/\/solarians.world/);
+    assert.match(messages[1].content, /<#1467824463964799070>/);
+    assert.match(messages[1].content, /<#1220407419604176906>/);
+    assert.match(messages[1].content, /Volts to buy raffle tickets/);
+    assert.match(messages[1].content, /Every month, funds are allocated to bid on or buy Solarians to raffle/);
 
     await service.lose(member([]));
-    await service.recognize(member(['volt']));
+    await service.recognize(member(['volt', 'Drone']));
+    assert.equal(messages.length, 4);
+    assert.match(messages[2].content, /^Welcome back to Solarians - RoboDAO, <@user>!/);
+    assert.match(messages[3].content, /<t:1700000000:D>/);
+    assert.match(messages[3].content, /I haven't seen you since <t:\d+:D>/);
+    await service.recognize(member(['volt', 'Drone']));
+    assert.equal(messages.length, 4);
+  } finally {
+    await new Promise((resolve, reject) => db.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test('preview uses the same layout without changing member history', async () => {
+  const db = new sqlite3.Database(':memory:');
+  const messages = [];
+  const channel = { send: async (message) => { messages.push(message); } };
+  const member = {
+    id: 'preview-user',
+    roles: { cache: new Map([
+      ['collector', { id: 'collector', name: 'Collector' }],
+      ['other', { id: 'other', name: 'Other' }],
+    ]) },
+  };
+  const service = createWelcomeService({ db, databaseReady: Promise.resolve(), config: {
+    COLLECTOR_GIVEAWAY_CHANNEL_ID: '1499788392798617871',
+    WEBUI_GIVEAWAY_CHANNELID: '1220407419604176906',
+  } });
+  try {
+    await service.ready;
+    await service.preview(member, channel);
     assert.equal(messages.length, 2);
-    assert.match(messages[1].content, /^Welcome back, <@user>!/);
-    assert.match(messages[1].content, /<t:1700000000:D>/);
-    assert.match(messages[1].content, /I haven't seen you since <t:\d+:D>/);
-    await service.recognize(member(['volt']));
-    assert.equal(messages.length, 2);
+    assert.match(messages[1].content, /<#1499788392798617871>/);
+    assert.doesNotMatch(messages[1].content, /Other/);
+    const count = await new Promise((resolve, reject) => db.get('SELECT COUNT(*) AS count FROM volt_member_history', (error, result) => error ? reject(error) : resolve(result.count)));
+    assert.equal(count, 0);
   } finally {
     await new Promise((resolve, reject) => db.close((error) => error ? reject(error) : resolve()));
   }
