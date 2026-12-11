@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const sqlite3 = require('sqlite3');
+const { MessageFlags } = require('discord.js');
 const { createWelcomeService } = require('../welcome-members');
 
 test('greets once on recognition and uses first and last dates on return', async () => {
@@ -24,7 +25,7 @@ test('greets once on recognition and uses first and last dates on return', async
     assert.deepEqual(messages[0].allowedMentions, { users: ['user'] });
     assert.match(messages[1].content, /https:\/\/solarians\.world/);
     assert.match(messages[1].content, /🏷️ \*\*Title giveaways\*\*\nYour title channels:\n• <#1467824463964799070>/);
-    assert.equal(messages[1].suppressEmbeds, true);
+    assert.equal(messages[1].flags, MessageFlags.SuppressEmbeds);
     assert.match(messages[1].content, /<#1467824463964799070>/);
     assert.match(messages[1].content, /Also check out the:\n• <#1432012231616368711>\n• https:\/\/solarians\.world/);
     assert.doesNotMatch(messages[1].content, /<#1230156107947835462>/);
@@ -67,7 +68,7 @@ test('preview uses the same layout without changing member history', async () =>
     assert.doesNotMatch(messages[1].content, /<#1499788392798617871>/);
     assert.match(messages[1].content, /When you earn a title role/);
     assert.match(messages[1].content, /Also check out the:\n• <#1432012231616368711>\n• https:\/\/solarians\.world/);
-    assert.equal(messages[1].suppressEmbeds, true);
+    assert.equal(messages[1].flags, MessageFlags.SuppressEmbeds);
     assert.doesNotMatch(messages[1].content, /Other/);
     const count = await new Promise((resolve, reject) => db.get('SELECT COUNT(*) AS count FROM volt_member_history', (error, result) => error ? reject(error) : resolve(result.count)));
     assert.equal(count, 0);

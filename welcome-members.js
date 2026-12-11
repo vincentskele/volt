@@ -1,4 +1,4 @@
-const { AttachmentBuilder } = require('discord.js');
+const { AttachmentBuilder, MessageFlags } = require('discord.js');
 const fs = require('fs');
 const path = require('path');
 
@@ -106,7 +106,7 @@ function createWelcomeService({ db, databaseReady, config = process.env, logger 
     await channel.send({
       content: introductoryMessage(member, config, history),
       allowedMentions: { parse: [] },
-      suppressEmbeds: true,
+      flags: MessageFlags.SuppressEmbeds,
     });
   }
 
