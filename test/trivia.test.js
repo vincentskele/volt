@@ -21,11 +21,11 @@ function startRound(mode, options = {}) {
     ...options,
   });
   const payments = [];
-  const finished = result.then(async winners => {
-    if (winners !== null) {
-      await rewardTriviaWinners(channel, question, winners, mode, 20, async (id, amount, analytics) => {
+  const finished = result.then(async roundResult => {
+    if (roundResult !== null) {
+      await rewardTriviaWinners(channel, question, roundResult.winners, mode, 20, async (id, amount, analytics) => {
         payments.push({ id, amount, ...analytics });
-      });
+      }, roundResult.correctSubmissionCount);
     }
   });
   let nextId = 0;
@@ -99,6 +99,7 @@ test('Fair Play waits 15 seconds and draws one winner from the correct first rep
   await round.finished;
   assert.equal(round.collector.endReason, 'time');
   assert.deepEqual(round.payments.map(({ id, amount }) => [id, amount]), [['on-cooldown', 20]]);
+  assert.match(round.announcements[0], /2 correct submissions.*<@on-cooldown> was chosen at random as the winner.*20 Volts/);
 });
 
 test('Community Trivia gives each eligible player five Volts once after the window closes', async () => {

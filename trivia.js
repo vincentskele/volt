@@ -64,19 +64,22 @@ function collectTriviaAnswers(channel, questionMessage, trivia, mode, {
     });
 
     collector.once('end', (_, reason) => {
-      if (reason === 'answered') return resolve(correctReplies);
+      if (reason === 'answered') return resolve({ winners: correctReplies, correctSubmissionCount: correctReplies.length });
       if (reason !== 'time') return resolve(null);
       if (mode === FAIR_PLAY && correctReplies.length > 0) {
-        return resolve([correctReplies[Math.floor(random() * correctReplies.length)]]);
+        return resolve({
+          winners: [correctReplies[Math.floor(random() * correctReplies.length)]],
+          correctSubmissionCount: correctReplies.length,
+        });
       }
-      resolve(correctReplies);
+      resolve({ winners: correctReplies, correctSubmissionCount: correctReplies.length });
     });
   });
 
   return { collector, result };
 }
 
-async function rewardTriviaWinners(channel, questionMessage, winners, mode, rewardAmount, updateWallet) {
+async function rewardTriviaWinners(channel, questionMessage, winners, mode, rewardAmount, updateWallet, correctSubmissionCount = winners.length) {
   if (winners.length === 0) {
     await channel.send('⌛ Time’s up! No correct replies this round.');
     return;
@@ -102,6 +105,9 @@ async function rewardTriviaWinners(channel, questionMessage, winners, mode, rewa
   if (mode === COMMUNITY_TRIVIA) {
     const players = rewarded.length === 1 ? 'player earned' : 'players earned';
     await channel.send(`✅ Community Trivia closed! ${rewarded.length} ${players} **${amount} Volts** each.`);
+  } else if (mode === FAIR_PLAY && rewarded.length > 0) {
+    const submissions = correctSubmissionCount === 1 ? 'submission' : 'submissions';
+    await channel.send(`✅ There were **${correctSubmissionCount} correct ${submissions}**. ${rewarded[0].author} was chosen at random as the winner and wins **${amount} Volts**!`);
   } else if (rewarded.length > 0) {
     await channel.send(`✅ Correct! ${rewarded[0].author} wins ${amount} Volts!`);
   }

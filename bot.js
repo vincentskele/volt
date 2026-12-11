@@ -1431,7 +1431,7 @@ async function askTriviaQuestion(channel, transmissionMessage, mode, rewardAmoun
     }
 
     if (dayGeneration !== triviaDayGeneration) return;
-    const questionMessage = await channel.send(`🎲 **${mode}**\n**${trivia.question}**\n${triviaRules(mode, rewardAmount)}`);
+    const questionMessage = await channel.send(`🎲 **${mode}**\n**${trivia.question}**`);
     if (dayGeneration !== triviaDayGeneration) {
       setupMessages.push(questionMessage);
       return;
@@ -1449,16 +1449,17 @@ async function askTriviaQuestion(channel, transmissionMessage, mode, rewardAmoun
     });
     console.log(`🧠 Trivia #${triviaCountToday} (${mode}): ${trivia.question}`);
 
-    const winners = await result;
+    const roundResult = await result;
     if (activeCollector === collector) activeCollector = null;
-    if (winners === null) return;
+    if (roundResult === null) return;
+    const { winners, correctSubmissionCount } = roundResult;
     // Keep the incoming transmission and its rules visible after a completed round.
     setupMessages.shift();
 
     if (mode === QUICK_DRAW && triviaTimeoutMs > 0 && winners.length > 0) {
       triviaUserTimeouts.set(winners[0].author.id, Date.now() + triviaTimeoutMs);
     }
-    await rewardTriviaWinners(channel, questionMessage, winners, mode, rewardAmount, updateWallet);
+    await rewardTriviaWinners(channel, questionMessage, winners, mode, rewardAmount, updateWallet, correctSubmissionCount);
   } catch (error) {
     console.error(`❌ Failed to finish ${mode} trivia:`, error);
   } finally {
