@@ -38,9 +38,10 @@ function introductoryMessage(member, config, history) {
     lines.push('🏷️ **Title giveaways**', 'When you earn a title role, check its matching giveaway channel.');
   }
   if (/^\d{17,20}$/.test(foodPartyGiveawayId)) {
-    lines.push('', `🎉 Also check out the: <#${foodPartyGiveawayId}>`);
+    lines.push('', '🎉 Also check out the:', `• <#${foodPartyGiveawayId}>`, '• https://solarians.world');
   }
   lines.push('', '⚡ **Volts and raffles**', 'Use Volts to buy raffle tickets. Every month, funds are allocated to bid on or buy Solarians to raffle.');
+  lines.push('', 'Keep Calm and Love Solana! :) Beep boop!');
   return lines.join('\n');
 }
 

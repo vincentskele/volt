@@ -127,5 +127,5 @@ Enable the **Server Members Intent** for the bot in the Discord Developer Portal
 
 The bot greets a member once when they first receive a Volt role, whether they join with the role or receive it later. It records the first recognized date and the date they leave or lose all Volt roles in SQLite. When they regain a Volt role, it tags them with a welcome back message and both dates. Existing membership before this feature is enabled cannot be dated retroactively.
 
-The heading and animation are sent first, followed by an introduction with the member's matching title giveaway channels, the Food Party giveaway channel, and a short explanation of Volts and monthly Solarian raffles. The nine title giveaway channels use their existing role-specific environment variables. `FOOD_PARTY_GIVEAWAY_CHANNEL_ID` can override the default Food Party channel ID.
+The heading and animation are sent first, followed by an introduction with the member's matching title giveaway channels, the Food Party giveaway channel, a Solarians World link without a preview embed, and a short explanation of Volts and monthly Solarian raffles. The nine title giveaway channels use their existing role-specific environment variables. `FOOD_PARTY_GIVEAWAY_CHANNEL_ID` can override the default Food Party channel ID.
 
