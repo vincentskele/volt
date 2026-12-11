@@ -1,6 +1,6 @@
 // bot.js
 require('dotenv').config();
-const { Client, GatewayIntentBits, Partials, Collection, MessageType } = require('discord.js');
+const { Client, GatewayIntentBits, Partials, Collection } = require('discord.js');
 const fs = require('fs');
 const path = require('path');
 const util = require('util');
@@ -13,6 +13,14 @@ const {
 const { UPDATES_REWARD_CHANNEL_ID, resolveReactionRewardChannelIds } = require('./announcement-config');
 const { createVoltBombService, isVoltBombChannel, resolveVoltBombConfig } = require('./volt-bomb');
 const { createWelcomeService, hasVoltRole } = require('./welcome-members');
+const {
+  ANSWER_WINDOW_MS,
+  QUICK_DRAW,
+  planTriviaModes,
+  triviaRules,
+  collectTriviaAnswers,
+  rewardTriviaWinners,
+} = require('./trivia');
 
 /**
  * Capture the last 160 structured console entries for the dashboard.
@@ -1212,7 +1220,9 @@ const triviaTimeoutHours = isTriviaTimeoutValid
   : 0;
 const triviaTimeoutMs = triviaTimeoutHours * MS_IN_HOUR;
 const triviaAskedToday = new Set();
+const uniqueTriviaQuestionCount = new Set(triviaQuestions.map(({ question }) => question)).size;
 const triviaUserTimeouts = new Map();
+let triviaModesToday = null;
 let triviaCountToday = 0;
 let activeCollector = null;
 let triviaInProgress = false;
@@ -1310,17 +1320,16 @@ async function deleteTriviaSetupMessages(messages) {
   }));
 }
 
-async function sendTriviaTransmission(channel, rewardAmount) {
+async function sendTriviaTransmission(channel, mode, rewardAmount) {
   const attachmentName = path.basename(TRIVIA_TRANSMISSION_GIF_PATH);
   return channel.send({
     embeds: [{
       color: 0x00e5ff,
       title: '📡 Incoming Transmission',
-      description: 'Trivia question from Solaria Prime inbound.',
+      description: `**${mode}** trivia question from Solaria Prime inbound.`,
       fields: [{
         name: 'How to play',
-        value: 'After the countdown, use Discord’s **Reply** on the trivia question to submit your answer. ' +
-          `Only your first reply counts. The first correct reply wins **${rewardAmount} Volts**.`,
+        value: `Wait for the countdown. ${triviaRules(mode, rewardAmount)}`,
       }],
       image: { url: `attachment://${attachmentName}` },
     }],
@@ -1332,7 +1341,8 @@ async function sendTriviaTransmission(channel, rewardAmount) {
  * Pace incoming transmissions across the remaining daily question slots.
  */
 function scheduleNextTriviaQuestion() {
-  const maxPerDay = parseInt(process.env.TRIVIA_QUESTIONS_PER_DAY, 10) || 3;
+  const configuredLimit = parseInt(process.env.TRIVIA_QUESTIONS_PER_DAY, 10) || 3;
+  const maxPerDay = Math.min(configuredLimit, uniqueTriviaQuestionCount);
 
   if (triviaInProgress || triviaQueued) {
     console.log('⏳ Trivia already in progress or queued; not scheduling another.');
@@ -1347,7 +1357,7 @@ function scheduleNextTriviaQuestion() {
   const { minMs, maxMs } = getTriviaDelayRange();
   const questionDelay = getRandomDelay(minMs, maxMs);
   const timeUntilReset = getMsUntilMidnightEST();
-  const latestTransmissionDelay = timeUntilReset - questionDelay - 3_000;
+  const latestTransmissionDelay = timeUntilReset - questionDelay - 3_000 - ANSWER_WINDOW_MS;
   if (latestTransmissionDelay < MS_IN_MINUTE) return;
 
   const remainingQuestions = maxPerDay - triviaCountToday;
@@ -1356,6 +1366,7 @@ function scheduleNextTriviaQuestion() {
   const minDelay = Math.min(maxDelay, Math.max(MS_IN_MINUTE, Math.floor(averageGap * 0.5)));
   const transmissionDelay = getRandomDelay(minDelay, maxDelay);
   const dayGeneration = triviaDayGeneration;
+  triviaModesToday ??= planTriviaModes(maxPerDay);
 
   triviaQueued = true;
   console.log(`⏳ Next trivia transmission scheduled in ${formatDuration(transmissionDelay)}.`);
@@ -1373,8 +1384,9 @@ async function postQueuedTriviaTransmission(questionDelay, dayGeneration) {
       throw new Error('Trivia channel was not found or is not text-based.');
     }
 
+    const mode = triviaModesToday[triviaCountToday];
     const rewardAmount = parseInt(process.env.TRIVIA_REWARD_AMOUNT, 10) || 50;
-    const transmissionMessage = await sendTriviaTransmission(channel, rewardAmount);
+    const transmissionMessage = await sendTriviaTransmission(channel, mode, rewardAmount);
     if (dayGeneration !== triviaDayGeneration) {
       await deleteTriviaSetupMessages([transmissionMessage]);
       return;
@@ -1386,7 +1398,7 @@ async function postQueuedTriviaTransmission(questionDelay, dayGeneration) {
       scheduledTriviaTimer = null;
       triviaQueued = false;
       queuedTransmissionMessage = null;
-      void askTriviaQuestion(channel, transmissionMessage, rewardAmount);
+      void askTriviaQuestion(channel, transmissionMessage, mode, rewardAmount, dayGeneration);
     }, questionDelay);
   } catch (error) {
     if (dayGeneration === triviaDayGeneration) triviaQueued = false;
@@ -1397,12 +1409,7 @@ async function postQueuedTriviaTransmission(questionDelay, dayGeneration) {
 /**
  * Ask a trivia question and wait for an answer
  */
-async function askTriviaQuestion(channel, transmissionMessage, rewardAmount) {
-  if (!channel) {
-    triviaInProgress = false;
-    return console.error("⚠️ Trivia channel not found.");
-  }
-
+async function askTriviaQuestion(channel, transmissionMessage, mode, rewardAmount, dayGeneration) {
   const trivia = getRandomTrivia();
   if (!trivia) {
     triviaInProgress = false;
@@ -1414,94 +1421,54 @@ async function askTriviaQuestion(channel, transmissionMessage, rewardAmount) {
   triviaAskedToday.add(trivia.question);
   triviaCountToday++;
 
-  // Just in case something weird left a collector behind
-  if (activeCollector) {
-    activeCollector.stop('force-stop');
-    activeCollector = null;
-  }
-
   const setupMessages = [transmissionMessage];
   activeTriviaCleanupMessages = setupMessages;
-  for (const count of [3, 2, 1]) {
-    const countdownMessage = await channel.send(`**${count}...**`);
-    setupMessages.push(countdownMessage);
-    await wait(1000);
+  try {
+    for (const count of [3, 2, 1]) {
+      if (dayGeneration !== triviaDayGeneration) return;
+      setupMessages.push(await channel.send(`**${count}...**`));
+      await wait(1000);
+    }
+
+    if (dayGeneration !== triviaDayGeneration) return;
+    const questionMessage = await channel.send(`🎲 **${mode}**\n**${trivia.question}**\n${triviaRules(mode, rewardAmount)}`);
+    if (dayGeneration !== triviaDayGeneration) {
+      setupMessages.push(questionMessage);
+      return;
+    }
+
+    const { collector, result } = collectTriviaAnswers(channel, questionMessage, trivia, mode, {
+      isUserTimedOut: isTriviaUserTimedOut,
+    });
+    activeCollector = collector;
+    void trackAnalyticsEvent({
+      eventType: 'trivia_question_asked',
+      source: 'trivia',
+      uniqueKey: `trivia-question:${questionMessage.id}`,
+      createdAt: Math.floor(questionMessage.createdTimestamp / 1000),
+    });
+    console.log(`🧠 Trivia #${triviaCountToday} (${mode}): ${trivia.question}`);
+
+    const winners = await result;
+    if (activeCollector === collector) activeCollector = null;
+    if (winners === null) return;
+    // Keep the incoming transmission and its rules visible after a completed round.
+    setupMessages.shift();
+
+    if (mode === QUICK_DRAW && triviaTimeoutMs > 0 && winners.length > 0) {
+      triviaUserTimeouts.set(winners[0].author.id, Date.now() + triviaTimeoutMs);
+    }
+    await rewardTriviaWinners(channel, questionMessage, winners, mode, rewardAmount, updateWallet);
+  } catch (error) {
+    console.error(`❌ Failed to finish ${mode} trivia:`, error);
+  } finally {
+    await deleteTriviaSetupMessages(setupMessages);
+    if (activeTriviaCleanupMessages === setupMessages) activeTriviaCleanupMessages = [];
+    if (dayGeneration === triviaDayGeneration) {
+      triviaInProgress = false;
+      void scheduleNextTriviaQuestion();
+    }
   }
-
-  const questionMessage = await channel.send(`🎲 **${trivia.question}**`);
-  void trackAnalyticsEvent({
-    eventType: 'trivia_question_asked',
-    source: 'trivia',
-    uniqueKey: `trivia-question:${questionMessage.id}`,
-    createdAt: Math.floor(questionMessage.createdTimestamp / 1000),
-  });
-  console.log(`🧠 Trivia #${triviaCountToday} asked: ${trivia.question}`);
-
-  const usersWhoReplied = new Set();
-  let winnerClaimed = false;
-
-  const collector = channel.createMessageCollector({
-    filter: msg => msg.type === MessageType.Reply &&
-      msg.reference?.messageId === questionMessage.id &&
-      !msg.author.bot && !isTriviaUserTimedOut(msg.author.id),
-    // You might want something like 10–15 minutes here instead of 24h:
-    // time: 15 * 60 * 1000,
-    time: MS_IN_24_HOURS,
-  });
-
-  activeCollector = collector;
-
-  collector.on('collect', async msg => {
-    if (winnerClaimed || usersWhoReplied.has(msg.author.id)) return;
-    usersWhoReplied.add(msg.author.id);
-
-    const userAnswer = msg.content.toLowerCase().trim();
-    const acceptedAnswers = trivia.answers || [trivia.answer];
-    const isCorrect = acceptedAnswers.some(ans => userAnswer.includes(ans.toLowerCase()));
-
-    if (isCorrect) {
-      winnerClaimed = true;
-      if (triviaTimeoutMs > 0) {
-        triviaUserTimeouts.set(msg.author.id, Date.now() + triviaTimeoutMs);
-      }
-      collector.stop('answered');
-      await deleteTriviaSetupMessages(setupMessages);
-      if (activeTriviaCleanupMessages === setupMessages) activeTriviaCleanupMessages = [];
-      try {
-        await updateWallet(msg.author.id, rewardAmount, {
-          eventType: 'earned',
-          source: 'trivia',
-          uniqueKey: `trivia:${questionMessage.id}:${msg.author.id}`,
-          createdAt: Math.floor(msg.createdTimestamp / 1000),
-        });
-        await channel.send(`✅ Correct! ${msg.author} wins ${rewardAmount} Volts!`);
-        console.log(`🏆 ${msg.author.tag} won trivia #${triviaCountToday} (+${rewardAmount} Volts)`);
-      } catch (error) {
-        console.error(`❌ Failed to finish trivia reward for ${msg.author.tag}:`, error);
-      } finally {
-        void scheduleNextTriviaQuestion();
-      }
-    }
-  });
-
-  collector.on('end', (_, reason) => {
-    activeCollector = null;
-    triviaInProgress = false;
-
-    if (reason === 'answered') {
-      console.log(`🎉 Trivia #${triviaCountToday} answered correctly.`);
-      return;
-    } else if (reason === 'reset') {
-      console.log("🔁 Trivia collector stopped due to daily reset.");
-      // Reset handler will schedule the next day's questions
-      return;
-    } else {
-      console.log(`❌ Trivia collector ended with reason: ${reason}`);
-    }
-
-    // Only *now* do we consider the next question.
-    void scheduleNextTriviaQuestion();
-  });
 }
 
 /**
@@ -1514,6 +1481,7 @@ function scheduleTriviaReset() {
     triviaDayGeneration++;
     triviaAskedToday.clear();
     triviaCountToday = 0;
+    triviaModesToday = null;
 
     if (activeCollector) {
       activeCollector.stop('reset');
