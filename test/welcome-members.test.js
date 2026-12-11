@@ -22,7 +22,9 @@ test('greets once on recognition and uses first and last dates on return', async
     assert.match(messages[0].content, /^Welcome to Solarians - RoboDAO, <@user>!/);
     assert.equal(messages[0].files.length, 1);
     assert.deepEqual(messages[0].allowedMentions, { users: ['user'] });
-    assert.match(messages[1].content, /https:\/\/solarians.world/);
+    assert.doesNotMatch(messages[1].content, /solarians\.world/);
+    assert.match(messages[1].content, /🏷️ \*\*Title giveaways\*\*\nYour title channels:\n• <#1467824463964799070>/);
+    assert.equal(messages[1].suppressEmbeds, true);
     assert.match(messages[1].content, /<#1467824463964799070>/);
     assert.match(messages[1].content, /<#1220407419604176906>/);
     assert.match(messages[1].content, /Volts to buy raffle tickets/);
@@ -60,7 +62,8 @@ test('preview uses the same layout without changing member history', async () =>
     await service.ready;
     await service.preview(member, channel);
     assert.equal(messages.length, 2);
-    assert.match(messages[1].content, /<#1499788392798617871>/);
+    assert.doesNotMatch(messages[1].content, /<#1499788392798617871>/);
+    assert.match(messages[1].content, /When you earn a title role/);
     assert.doesNotMatch(messages[1].content, /Other/);
     const count = await new Promise((resolve, reject) => db.get('SELECT COUNT(*) AS count FROM volt_member_history', (error, result) => error ? reject(error) : resolve(result.count)));
     assert.equal(count, 0);

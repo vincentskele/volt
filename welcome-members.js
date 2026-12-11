@@ -20,7 +20,6 @@ const TITLE_CHANNELS = [
   ['Pilot', 'PILOT'],
   ['Spy', 'SPY'],
   ['Commander', 'COMMANDER'],
-  ['Collector', 'COLLECTOR_GIVEAWAY_CHANNEL_ID'],
 ];
 
 function introductoryMessage(member, config, history) {
@@ -33,16 +32,15 @@ function introductoryMessage(member, config, history) {
   if (history?.last_lost_at) {
     lines.push(`You used to be here in <t:${Math.floor(history.first_recognized_at / 1000)}:D>, but I haven't seen you since <t:${Math.floor(history.last_lost_at / 1000)}:D>.`, '');
   }
-  lines.push('Explore the Solarians world: https://solarians.world');
   if (titleChannels.length) {
-    lines.push(`🏷️ Join the title giveaway channels for your roles: ${titleChannels.join(', ')}.`);
+    lines.push('🏷️ **Title giveaways**', 'Your title channels:', ...titleChannels.map((channel) => `• ${channel}`));
   } else {
-    lines.push('🏷️ When you earn a title role, check its matching title giveaway channel.');
+    lines.push('🏷️ **Title giveaways**', 'When you earn a title role, check its matching giveaway channel.');
   }
   if (/^\d{17,20}$/.test(giveawaysId || '')) {
-    lines.push(`🎉 Check out <#${giveawaysId}> for more giveaways.`);
+    lines.push('', `🎉 More giveaways: <#${giveawaysId}>`);
   }
-  lines.push('⚡ Use Volts to buy raffle tickets. Every month, funds are allocated to bid on or buy Solarians to raffle.');
+  lines.push('', '⚡ **Volts and raffles**', 'Use Volts to buy raffle tickets. Every month, funds are allocated to bid on or buy Solarians to raffle.');
   return lines.join('\n');
 }
 
@@ -107,6 +105,7 @@ function createWelcomeService({ db, databaseReady, config = process.env, logger 
     await channel.send({
       content: introductoryMessage(member, config, history),
       allowedMentions: { parse: [] },
+      suppressEmbeds: true,
     });
   }
 
