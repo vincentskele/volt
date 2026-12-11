@@ -59,7 +59,7 @@ test('the daily plan shuffles the 70/20/10 mix and rounds small daily totals', (
   ]);
   assert.match(triviaRules('Quick Draw', 20), /first correct reply wins \*\*20 Volts\*\*/);
   assert.match(triviaRules('Fair Play', 20), /15 seconds.*at random.*20 Volts/);
-  assert.match(triviaRules('Community Trivia', 20), /15 seconds.*Everyone.*5 Volts/);
+  assert.match(triviaRules('Community Trivia', 20), /15 seconds.*One correct player wins \*\*20 Volts\*\*.*Two split.*Three or more earn \*\*5 Volts\*\*/);
 });
 
 test('Quick Draw pays the first eligible correct reply immediately and keeps the original reply rules', async () => {
@@ -102,7 +102,7 @@ test('Fair Play waits 15 seconds and draws one winner from the correct first rep
   assert.match(round.announcements[0], /2 correct submissions.*<@on-cooldown> was chosen at random as the winner.*20 Volts/);
 });
 
-test('Community Trivia gives each eligible player five Volts once after the window closes', async () => {
+test('Community Trivia splits the round reward between two eligible players', async () => {
   const round = startRound('Community Trivia');
   assert.equal(round.collector.options.time, 15_000);
   await round.reply('first', 'Mercury');
@@ -114,9 +114,39 @@ test('Community Trivia gives each eligible player five Volts once after the wind
   round.collector.stop('time');
   await round.finished;
   assert.deepEqual(round.payments.map(({ id, amount, uniqueKey }) => [id, amount, uniqueKey]), [
-    ['first', 5, 'trivia:question:first'], ['second', 5, 'trivia:question:second'],
+    ['first', 10, 'trivia:question:first'], ['second', 10, 'trivia:question:second'],
   ]);
-  assert.match(round.announcements[0], /2 players earned \*\*5 Volts\*\* each/);
+  assert.match(round.announcements[0], /2 players earned \*\*10 Volts\*\* each/);
+});
+
+test('Community Trivia pays the full reward to one correct player', async () => {
+  const round = startRound('Community Trivia');
+  await round.reply('winner', 'Mercury');
+  round.collector.stop('time');
+  await round.finished;
+  assert.deepEqual(round.payments.map(({ id, amount }) => [id, amount]), [['winner', 20]]);
+  assert.match(round.announcements[0], /1 player earned \*\*20 Volts\*\*/);
+});
+
+test('Community Trivia pays five Volts each when three or more players answer correctly', async () => {
+  const round = startRound('Community Trivia');
+  for (const id of ['first', 'second', 'third']) await round.reply(id, 'Mercury');
+  round.collector.stop('time');
+  await round.finished;
+  assert.deepEqual(round.payments.map(({ amount }) => amount), [5, 5, 5]);
+  assert.match(round.announcements[0], /3 players earned \*\*5 Volts\*\* each/);
+});
+
+test('Community Trivia splits an odd reward into whole Volts', async () => {
+  const payouts = [];
+  const announcements = [];
+  const winners = ['first', 'second'].map(id => ({
+    author: { id, tag: id, toString: () => `<@${id}>` }, createdTimestamp: 1_800_000_000_000,
+  }));
+  await rewardTriviaWinners({ send: async message => announcements.push(message) }, { id: 'question' },
+    winners, 'Community Trivia', 55, async (id, amount) => payouts.push([id, amount]));
+  assert.deepEqual(payouts, [['first', 28], ['second', 27]]);
+  assert.match(announcements[0], /<@first> earned \*\*28 Volts\*\* and <@second> earned \*\*27 Volts\*\*/);
 });
 
 test('expired rounds without correct answers and canceled rounds do not pay out', async () => {

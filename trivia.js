@@ -32,7 +32,7 @@ function triviaRules(mode, rewardAmount) {
   const windowRule = `${replyRule} You have **${ANSWER_WINDOW_MS / 1000} seconds** from when the question appears.`;
   return mode === FAIR_PLAY
     ? `${windowRule} One correct reply is chosen at random to win **${rewardAmount} Volts**.`
-    : `${windowRule} Everyone who answers correctly earns **${COMMUNITY_REWARD} Volts**.`;
+    : `${windowRule} One correct player wins **${rewardAmount} Volts**. Two split that reward as evenly as possible, with the first correct reply getting any extra Volt. Three or more earn **${COMMUNITY_REWARD} Volts** each.`;
 }
 
 function collectTriviaAnswers(channel, questionMessage, trivia, mode, {
@@ -85,9 +85,14 @@ async function rewardTriviaWinners(channel, questionMessage, winners, mode, rewa
     return;
   }
 
-  const amount = mode === COMMUNITY_TRIVIA ? COMMUNITY_REWARD : rewardAmount;
+  const communityAmount = winners.length === 1 ? rewardAmount
+    : winners.length === 2 ? Math.floor(rewardAmount / 2)
+      : COMMUNITY_REWARD;
   const rewarded = [];
-  for (const msg of winners) {
+  for (const [index, msg] of winners.entries()) {
+    const amount = mode === COMMUNITY_TRIVIA
+      ? communityAmount + (winners.length === 2 && index === 0 ? rewardAmount % 2 : 0)
+      : rewardAmount;
     try {
       await updateWallet(msg.author.id, amount, {
         eventType: 'earned',
@@ -95,7 +100,7 @@ async function rewardTriviaWinners(channel, questionMessage, winners, mode, rewa
         uniqueKey: `trivia:${questionMessage.id}:${msg.author.id}`,
         createdAt: Math.floor(msg.createdTimestamp / 1000),
       });
-      rewarded.push(msg);
+      rewarded.push({ msg, amount });
       console.log(`🏆 ${msg.author.tag} earned ${amount} Volts in ${mode}.`);
     } catch (error) {
       console.error(`❌ Failed to award trivia Volts to ${msg.author.tag}:`, error);
@@ -103,13 +108,21 @@ async function rewardTriviaWinners(channel, questionMessage, winners, mode, rewa
   }
 
   if (mode === COMMUNITY_TRIVIA) {
-    const players = rewarded.length === 1 ? 'player earned' : 'players earned';
-    await channel.send(`✅ Community Trivia closed! ${rewarded.length} ${players} **${amount} Volts** each.`);
+    if (rewarded.length === 0) return;
+    const payouts = new Set(rewarded.map(({ amount }) => amount));
+    if (payouts.size === 1) {
+      const players = rewarded.length === 1 ? 'player earned' : 'players earned';
+      const each = rewarded.length === 1 ? '' : ' each';
+      await channel.send(`✅ Community Trivia closed! ${rewarded.length} ${players} **${rewarded[0].amount} Volts**${each}.`);
+    } else {
+      const details = rewarded.map(({ msg, amount }) => `${msg.author} earned **${amount} Volts**`).join(' and ');
+      await channel.send(`✅ Community Trivia closed! ${details}.`);
+    }
   } else if (mode === FAIR_PLAY && rewarded.length > 0) {
     const submissions = correctSubmissionCount === 1 ? 'submission' : 'submissions';
-    await channel.send(`✅ There were **${correctSubmissionCount} correct ${submissions}**. ${rewarded[0].author} was chosen at random as the winner and wins **${amount} Volts**!`);
+    await channel.send(`✅ There were **${correctSubmissionCount} correct ${submissions}**. ${rewarded[0].msg.author} was chosen at random as the winner and wins **${rewarded[0].amount} Volts**!`);
   } else if (rewarded.length > 0) {
-    await channel.send(`✅ Correct! ${rewarded[0].author} wins ${amount} Volts!`);
+    await channel.send(`✅ Correct! ${rewarded[0].msg.author} wins ${rewarded[0].amount} Volts!`);
   }
 }
 
