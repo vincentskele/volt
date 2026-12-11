@@ -27,7 +27,7 @@ function introductoryMessage(member, config, history) {
   const titleChannels = TITLE_CHANNELS
     .filter(([name, key]) => roleNames.has(name.toLowerCase()) && /^\d{17,20}$/.test(config[key] || ''))
     .map(([, key]) => `<#${config[key]}>`);
-  const giveawaysId = config.GIVEAWAYS_CHANNEL_ID || config.WEBUI_GIVEAWAY_CHANNELID;
+  const foodPartyGiveawayId = config.FOOD_PARTY_GIVEAWAY_CHANNEL_ID || '1432012231616368711';
   const lines = [];
   if (history?.last_lost_at) {
     lines.push(`You used to be here in <t:${Math.floor(history.first_recognized_at / 1000)}:D>, but I haven't seen you since <t:${Math.floor(history.last_lost_at / 1000)}:D>.`, '');
@@ -37,8 +37,8 @@ function introductoryMessage(member, config, history) {
   } else {
     lines.push('🏷️ **Title giveaways**', 'When you earn a title role, check its matching giveaway channel.');
   }
-  if (/^\d{17,20}$/.test(giveawaysId || '')) {
-    lines.push('', `🎉 More giveaways: <#${giveawaysId}>`);
+  if (/^\d{17,20}$/.test(foodPartyGiveawayId)) {
+    lines.push('', `🎉 Also check out the: <#${foodPartyGiveawayId}>`);
   }
   lines.push('', '⚡ **Volts and raffles**', 'Use Volts to buy raffle tickets. Every month, funds are allocated to bid on or buy Solarians to raffle.');
   return lines.join('\n');
