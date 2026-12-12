@@ -129,6 +129,7 @@ async function rewardTriviaWinners(channel, questionMessage, winners, mode, rewa
 module.exports = {
   ANSWER_WINDOW_MS,
   QUICK_DRAW,
+  COMMUNITY_TRIVIA,
   planTriviaModes,
   triviaRules,
   collectTriviaAnswers,

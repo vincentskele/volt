@@ -16,6 +16,7 @@ const { createWelcomeService, hasVoltRole } = require('./welcome-members');
 const {
   ANSWER_WINDOW_MS,
   QUICK_DRAW,
+  COMMUNITY_TRIVIA,
   planTriviaModes,
   triviaRules,
   collectTriviaAnswers,
@@ -1212,6 +1213,10 @@ const TRIVIA_TRANSMISSION_GIF_PATH = path.join(
   'public',
   'Cyberpunk_Robot_Incoming_Transmission.gif'
 );
+const TRIVIA_TRANSMISSION_GIFS = new Map([
+  [QUICK_DRAW, path.join(__dirname, 'assets', 'quick-draw-amber.gif')],
+  [COMMUNITY_TRIVIA, path.join(__dirname, 'assets', 'community-trivia-violet.gif')],
+]);
 const configuredTriviaTimeoutHours = process.env.TRIVIA_TIMEOUT_HOURS?.trim() ?? '';
 const parsedTriviaTimeoutHours = Number(configuredTriviaTimeoutHours || 0);
 const isTriviaTimeoutValid = Number.isFinite(parsedTriviaTimeoutHours) && parsedTriviaTimeoutHours >= 0;
@@ -1321,7 +1326,8 @@ async function deleteTriviaSetupMessages(messages) {
 }
 
 async function sendTriviaTransmission(channel, mode, rewardAmount) {
-  const attachmentName = path.basename(TRIVIA_TRANSMISSION_GIF_PATH);
+  const gifPath = TRIVIA_TRANSMISSION_GIFS.get(mode) ?? TRIVIA_TRANSMISSION_GIF_PATH;
+  const attachmentName = path.basename(gifPath);
   return channel.send({
     embeds: [{
       color: 0x00e5ff,
@@ -1333,7 +1339,7 @@ async function sendTriviaTransmission(channel, mode, rewardAmount) {
       }],
       image: { url: `attachment://${attachmentName}` },
     }],
-    files: [{ attachment: TRIVIA_TRANSMISSION_GIF_PATH, name: attachmentName }],
+    files: [{ attachment: gifPath, name: attachmentName }],
   });
 }
 
