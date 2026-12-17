@@ -1,46 +1,72 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Client, MessageCollector, MessageType } = require('discord.js');
-const { planTriviaModes, triviaRules, collectTriviaAnswers, rewardTriviaWinners } = require('../trivia');
+const {
+  planTriviaModes, triviaRules, collectTriviaAnswers, trackTriviaReplies, cleanUpTriviaRound, rewardTriviaWinners,
+} = require('../trivia');
 
 function startRound(mode, options = {}) {
+  const { cleanup = false, beforeAnnouncement, ...answerOptions } = options;
   const announcements = [];
+  const deleted = [];
+  const events = [];
+  function message(id, fields = {}) {
+    return { id, async delete() { deleted.push(id); events.push(id); }, ...fields };
+  }
   const channel = {
     id: 'trivia-channel',
     client: new Client({ intents: [] }),
     createMessageCollector(options) {
       return new MessageCollector(this, options);
     },
-    async send(message) {
-      announcements.push(message);
+    async send(content) {
+      await beforeAnnouncement?.();
+      announcements.push(content);
+      events.push('announced');
+      return message('result');
     },
   };
-  const question = { id: 'question', createdTimestamp: 1_800_000_000_000 };
+  const question = message('question', { createdTimestamp: 1_800_000_000_000 });
+  const replyCollector = cleanup ? trackTriviaReplies(channel, question) : null;
   const { collector, result } = collectTriviaAnswers(channel, question, { answers: ['Mercury', '☿'] }, mode, {
     isUserTimedOut: id => id === 'on-cooldown',
-    ...options,
+    ...answerOptions,
   });
   const payments = [];
   const finished = result.then(async roundResult => {
-    if (roundResult !== null) {
-      await rewardTriviaWinners(channel, question, roundResult.winners, mode, 20, async (id, amount, analytics) => {
-        payments.push({ id, amount, ...analytics });
-      }, roundResult.correctSubmissionCount);
+    let announcement;
+    try {
+      if (roundResult !== null) {
+        announcement = await rewardTriviaWinners(channel, question, roundResult.winners, mode, 20, async (id, amount, analytics) => {
+          payments.push({ id, amount, ...analytics });
+        }, roundResult.correctSubmissionCount);
+      }
+    } finally {
+      if (cleanup) {
+        const setup = ['transmission', 'countdown-3', 'countdown-2', 'countdown-1'].map(id => message(id));
+        if (roundResult && !announcement) setup.shift();
+        await cleanUpTriviaRound(setup, question, replyCollector, announcement);
+      }
     }
   });
   let nextId = 0;
 
   return {
     collector,
+    replyCollector,
     finished,
     announcements,
     payments,
-    async reply(userId, content, { offset = 500, messageId = question.id, type = MessageType.Reply, bot = false } = {}) {
-      await collector.handleCollect({
-        id: String(++nextId), channelId: channel.id, content, type,
+    deleted,
+    events,
+    async reply(userId, content, { offset = 500, messageId = question.id, type = MessageType.Reply, bot = false, canDelete = true } = {}) {
+      const reply = message(`reply-${++nextId}`, {
+        channelId: channel.id, content, type, deletable: canDelete,
         reference: { messageId }, createdTimestamp: question.createdTimestamp + offset,
         author: { id: userId, tag: userId, bot, toString: () => `<@${userId}>` },
       });
+      await replyCollector?.handleCollect(reply);
+      if (!collector.ended) await collector.handleCollect(reply);
     },
   };
 }
@@ -60,6 +86,67 @@ test('the daily plan shuffles the 70/20/10 mix and rounds small daily totals', (
   assert.match(triviaRules('Quick Draw', 20), /first correct reply wins \*\*20 Volts\*\*/);
   assert.match(triviaRules('Fair Play', 20), /15 seconds.*at random.*20 Volts/);
   assert.match(triviaRules('Community Trivia', 20), /15 seconds.*One correct player wins \*\*20 Volts\*\*.*Two split.*Three or more earn \*\*5 Volts\*\*/);
+});
+
+test('cleanup follows the announcement, removes direct player replies, and expires the result at 15 minutes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const round = startRound('Quick Draw', {
+    cleanup: true,
+    async beforeAnnouncement() {
+      assert.deepEqual(round.deleted, []);
+      await round.reply('late', 'Venus');
+    },
+  });
+
+  await round.reply('player', 'Venus');
+  await round.reply('player', 'Mercury');
+  await round.reply('on-cooldown', 'Mercury');
+  await round.reply('bystander', 'Mercury', { type: MessageType.Default });
+  await round.reply('other-question', 'Mercury', { messageId: 'other-question' });
+  await round.reply('robot', 'Mercury', { bot: true });
+  await round.reply('protected', 'Venus', { canDelete: false });
+  await round.reply('winner', 'Mercury');
+  await round.finished;
+
+  assert.equal(round.events[0], 'announced');
+  assert.deepEqual(round.deleted, ['transmission', 'countdown-3', 'countdown-2', 'countdown-1', 'question',
+    'reply-1', 'reply-2', 'reply-3', 'reply-8', 'reply-9']);
+  assert.equal(round.replyCollector.ended, true);
+  assert.deepEqual(round.payments.map(({ id }) => id), ['winner']);
+  t.mock.timers.tick(899_999);
+  assert.equal(round.deleted.includes('result'), false);
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  assert.equal(round.deleted.at(-1), 'result');
+});
+
+test('a no-correct-replies announcement triggers cleanup and a canceled round only removes its setup', async () => {
+  const expired = startRound('Fair Play', { cleanup: true });
+  await expired.reply('player', 'Venus');
+  expired.collector.stop('time');
+  await expired.finished;
+  assert.match(expired.announcements[0], /No correct replies/);
+  assert.deepEqual(expired.deleted, ['transmission', 'countdown-3', 'countdown-2', 'countdown-1', 'question', 'reply-1']);
+
+  const canceled = startRound('Community Trivia', { cleanup: true });
+  await canceled.reply('player', 'Mercury');
+  canceled.collector.stop('reset');
+  await canceled.finished;
+  assert.equal(canceled.replyCollector.ended, true);
+  assert.deepEqual(canceled.payments, []);
+  assert.deepEqual(canceled.announcements, []);
+  assert.deepEqual(canceled.deleted, ['transmission', 'countdown-3', 'countdown-2', 'countdown-1']);
+});
+
+test('a failed announcement leaves the question and replies visible and stops tracking', async () => {
+  const round = startRound('Quick Draw', {
+    cleanup: true,
+    beforeAnnouncement() { throw new Error('Discord unavailable'); },
+  });
+  await round.reply('winner', 'Mercury');
+  await assert.rejects(round.finished, /Discord unavailable/);
+  assert.equal(round.replyCollector.ended, true);
+  assert.deepEqual(round.deleted, ['countdown-3', 'countdown-2', 'countdown-1']);
 });
 
 test('Quick Draw pays the first eligible correct reply immediately and keeps the original reply rules', async () => {

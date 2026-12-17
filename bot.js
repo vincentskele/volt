@@ -20,6 +20,9 @@ const {
   planTriviaModes,
   triviaRules,
   collectTriviaAnswers,
+  trackTriviaReplies,
+  deleteTriviaMessages,
+  cleanUpTriviaRound,
   rewardTriviaWinners,
 } = require('./trivia');
 
@@ -1314,17 +1317,6 @@ function wait(milliseconds) {
   return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
 
-async function deleteTriviaSetupMessages(messages) {
-  const uniqueMessages = [...new Map(
-    messages.filter(Boolean).map(message => [message.id, message])
-  ).values()];
-
-  await Promise.allSettled(uniqueMessages.map(async message => {
-    if (message.deletable === false) return;
-    await message.delete();
-  }));
-}
-
 async function sendTriviaTransmission(channel, mode, rewardAmount) {
   const gifPath = TRIVIA_TRANSMISSION_GIFS.get(mode) ?? TRIVIA_TRANSMISSION_GIF_PATH;
   const attachmentName = path.basename(gifPath);
@@ -1394,7 +1386,7 @@ async function postQueuedTriviaTransmission(questionDelay, dayGeneration) {
     const rewardAmount = parseInt(process.env.TRIVIA_REWARD_AMOUNT, 10) || 50;
     const transmissionMessage = await sendTriviaTransmission(channel, mode, rewardAmount);
     if (dayGeneration !== triviaDayGeneration) {
-      await deleteTriviaSetupMessages([transmissionMessage]);
+      await deleteTriviaMessages([transmissionMessage]);
       return;
     }
     queuedTransmissionMessage = transmissionMessage;
@@ -1419,7 +1411,7 @@ async function askTriviaQuestion(channel, transmissionMessage, mode, rewardAmoun
   const trivia = getRandomTrivia();
   if (!trivia) {
     triviaInProgress = false;
-    await deleteTriviaSetupMessages([transmissionMessage]);
+    await deleteTriviaMessages([transmissionMessage]);
     return console.warn("⚠️ No unused trivia questions left today.");
   }
 
@@ -1429,6 +1421,10 @@ async function askTriviaQuestion(channel, transmissionMessage, mode, rewardAmoun
 
   const setupMessages = [transmissionMessage];
   activeTriviaCleanupMessages = setupMessages;
+  let questionMessage;
+  let replyCollector;
+  let roundResult;
+  let announcement;
   try {
     for (const count of [3, 2, 1]) {
       if (dayGeneration !== triviaDayGeneration) return;
@@ -1437,12 +1433,13 @@ async function askTriviaQuestion(channel, transmissionMessage, mode, rewardAmoun
     }
 
     if (dayGeneration !== triviaDayGeneration) return;
-    const questionMessage = await channel.send(`🎲 **${mode}**\n**${trivia.question}**`);
+    questionMessage = await channel.send(`🎲 **${mode}**\n**${trivia.question}**`);
     if (dayGeneration !== triviaDayGeneration) {
       setupMessages.push(questionMessage);
       return;
     }
 
+    replyCollector = trackTriviaReplies(channel, questionMessage);
     const { collector, result } = collectTriviaAnswers(channel, questionMessage, trivia, mode, {
       isUserTimedOut: isTriviaUserTimedOut,
     });
@@ -1455,21 +1452,19 @@ async function askTriviaQuestion(channel, transmissionMessage, mode, rewardAmoun
     });
     console.log(`🧠 Trivia #${triviaCountToday} (${mode}): ${trivia.question}`);
 
-    const roundResult = await result;
+    roundResult = await result;
     if (activeCollector === collector) activeCollector = null;
     if (roundResult === null) return;
     const { winners, correctSubmissionCount } = roundResult;
-    // Keep the incoming transmission and its rules visible after a completed round.
-    setupMessages.shift();
-
     if (mode === QUICK_DRAW && triviaTimeoutMs > 0 && winners.length > 0) {
       triviaUserTimeouts.set(winners[0].author.id, Date.now() + triviaTimeoutMs);
     }
-    await rewardTriviaWinners(channel, questionMessage, winners, mode, rewardAmount, updateWallet, correctSubmissionCount);
+    announcement = await rewardTriviaWinners(channel, questionMessage, winners, mode, rewardAmount, updateWallet, correctSubmissionCount);
   } catch (error) {
     console.error(`❌ Failed to finish ${mode} trivia:`, error);
   } finally {
-    await deleteTriviaSetupMessages(setupMessages);
+    if (roundResult && !announcement) setupMessages.shift();
+    await cleanUpTriviaRound(setupMessages, questionMessage, replyCollector, announcement);
     if (activeTriviaCleanupMessages === setupMessages) activeTriviaCleanupMessages = [];
     if (dayGeneration === triviaDayGeneration) {
       triviaInProgress = false;
@@ -1503,7 +1498,7 @@ function scheduleTriviaReset() {
     const staleSetupMessages = [queuedTransmissionMessage, ...activeTriviaCleanupMessages];
     queuedTransmissionMessage = null;
     activeTriviaCleanupMessages = [];
-    void deleteTriviaSetupMessages(staleSetupMessages);
+    void deleteTriviaMessages(staleSetupMessages);
 
     triviaInProgress = false;
     triviaQueued = false;

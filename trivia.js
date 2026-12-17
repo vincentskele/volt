@@ -1,6 +1,7 @@
 const { MessageType } = require('discord.js');
 
 const ANSWER_WINDOW_MS = 15_000;
+const RESULT_MESSAGE_LIFETIME_MS = 15 * 60_000;
 const COMMUNITY_REWARD = 5;
 const QUICK_DRAW = 'Quick Draw';
 const FAIR_PLAY = 'Fair Play';
@@ -35,6 +36,10 @@ function triviaRules(mode, rewardAmount) {
     : `${windowRule} One correct player wins **${rewardAmount} Volts**. Two split that reward as evenly as possible, with the first correct reply getting any extra Volt. Three or more earn **${COMMUNITY_REWARD} Volts** each.`;
 }
 
+function isPlayerReply(msg, questionMessage) {
+  return msg.type === MessageType.Reply && msg.reference?.messageId === questionMessage.id && !msg.author.bot;
+}
+
 function collectTriviaAnswers(channel, questionMessage, trivia, mode, {
   isUserTimedOut,
   random = Math.random,
@@ -46,8 +51,7 @@ function collectTriviaAnswers(channel, questionMessage, trivia, mode, {
   const acceptedAnswers = (trivia.answers || [trivia.answer]).map(answer => answer.toLowerCase());
 
   const collector = channel.createMessageCollector({
-    filter: msg => msg.type === MessageType.Reply &&
-      msg.reference?.messageId === questionMessage.id && !msg.author.bot &&
+    filter: msg => isPlayerReply(msg, questionMessage) &&
       (isQuickDraw ? !isUserTimedOut(msg.author.id) : msg.createdTimestamp < deadline),
     time: isQuickDraw ? 86_400_000 : ANSWER_WINDOW_MS,
   });
@@ -79,10 +83,35 @@ function collectTriviaAnswers(channel, questionMessage, trivia, mode, {
   return { collector, result };
 }
 
+function trackTriviaReplies(channel, questionMessage) {
+  // Scoring can close before the result is posted. Keep tracking direct replies until cleanup.
+  return channel.createMessageCollector({ filter: msg => isPlayerReply(msg, questionMessage) });
+}
+
+async function deleteTriviaMessages(messages) {
+  const uniqueMessages = [...new Map(
+    messages.filter(Boolean).map(message => [message.id, message])
+  ).values()];
+
+  await Promise.allSettled(uniqueMessages.map(async message => {
+    if (message.deletable === false) return;
+    await message.delete();
+  }));
+}
+
+async function cleanUpTriviaRound(setupMessages, questionMessage, replyCollector, announcement) {
+  replyCollector?.stop();
+  if (announcement) {
+    setTimeout(() => void deleteTriviaMessages([announcement]), RESULT_MESSAGE_LIFETIME_MS).unref();
+    await deleteTriviaMessages([...setupMessages, questionMessage, ...replyCollector.collected.values()]);
+    return;
+  }
+  await deleteTriviaMessages(setupMessages);
+}
+
 async function rewardTriviaWinners(channel, questionMessage, winners, mode, rewardAmount, updateWallet, correctSubmissionCount = winners.length) {
   if (winners.length === 0) {
-    await channel.send('⌛ Time’s up! No correct replies this round.');
-    return;
+    return channel.send('⌛ Time’s up! No correct replies this round.');
   }
 
   const communityAmount = winners.length === 1 ? rewardAmount
@@ -113,16 +142,17 @@ async function rewardTriviaWinners(channel, questionMessage, winners, mode, rewa
     if (payouts.size === 1) {
       const players = rewarded.length === 1 ? 'player earned' : 'players earned';
       const each = rewarded.length === 1 ? '' : ' each';
-      await channel.send(`✅ Community Trivia closed! ${rewarded.length} ${players} **${rewarded[0].amount} Volts**${each}.`);
-    } else {
-      const details = rewarded.map(({ msg, amount }) => `${msg.author} earned **${amount} Volts**`).join(' and ');
-      await channel.send(`✅ Community Trivia closed! ${details}.`);
+      return channel.send(`✅ Community Trivia closed! ${rewarded.length} ${players} **${rewarded[0].amount} Volts**${each}.`);
     }
-  } else if (mode === FAIR_PLAY && rewarded.length > 0) {
+    const details = rewarded.map(({ msg, amount }) => `${msg.author} earned **${amount} Volts**`).join(' and ');
+    return channel.send(`✅ Community Trivia closed! ${details}.`);
+  }
+  if (mode === FAIR_PLAY && rewarded.length > 0) {
     const submissions = correctSubmissionCount === 1 ? 'submission' : 'submissions';
-    await channel.send(`✅ There were **${correctSubmissionCount} correct ${submissions}**. ${rewarded[0].msg.author} was chosen at random as the winner and wins **${rewarded[0].amount} Volts**!`);
-  } else if (rewarded.length > 0) {
-    await channel.send(`✅ Correct! ${rewarded[0].msg.author} wins ${rewarded[0].amount} Volts!`);
+    return channel.send(`✅ There were **${correctSubmissionCount} correct ${submissions}**. ${rewarded[0].msg.author} was chosen at random as the winner and wins **${rewarded[0].amount} Volts**!`);
+  }
+  if (rewarded.length > 0) {
+    return channel.send(`✅ Correct! ${rewarded[0].msg.author} wins ${rewarded[0].amount} Volts!`);
   }
 }
 
@@ -133,5 +163,8 @@ module.exports = {
   planTriviaModes,
   triviaRules,
   collectTriviaAnswers,
+  trackTriviaReplies,
+  deleteTriviaMessages,
+  cleanUpTriviaRound,
   rewardTriviaWinners,
 };
