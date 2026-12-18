@@ -3569,6 +3569,17 @@ app.get('/api/console', (req, res) => {
 
 
 
+// Verified holders use the same authenticated Volt account as the dashboard.
+const { registerVerifiedHolders } = require(path.resolve(__dirname, '..', '..', 'robo-check', 'src', 'voltHolders.js'));
+registerVerifiedHolders(app, {
+  authenticateToken,
+  dbGet: (...args) => dbGet(...args),
+  dbAll: (...args) => dbAll(...args),
+  readHolders: readRoboCheckHolders,
+  readAccounts: readRoboCheckAccounts,
+  authConfigured: Boolean(process.env.JWT_SECRET && process.env.JWT_SECRET !== 'your-very-secure-secret'),
+});
+
 // Default route → serve index.html
 app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
